@@ -3,6 +3,8 @@ const state = { category: "All", query: "", categoryQuery: "", offset: 0, total:
 let mpegtsPlayer = null;
 let recordingInfo = { status: "idle", channel: "", elapsed: 0, filePath: "", error: "" };
 let recordingPollTimer = null;
+let lastPlaybackDiagnosticAt = 0;
+let lastPlaybackStats = {};
 const elements = {
   categories: document.querySelector("#categories"),
   grid: document.querySelector("#grid"),
@@ -264,6 +266,34 @@ async function endRecording() {
   }
 }
 
+function reportPlaybackDiagnostics(stats = lastPlaybackStats, event = "stats") {
+  if (!Number.isInteger(state.selectedId)) return;
+  const now = Date.now();
+  if (event === "stats" && now - lastPlaybackDiagnosticAt < 5000) return;
+  if (event === "stats") lastPlaybackDiagnosticAt = now;
+  let bufferedSeconds = 0;
+  for (let index = 0; index < elements.player.buffered.length; index += 1) {
+    const start = elements.player.buffered.start(index);
+    const end = elements.player.buffered.end(index);
+    if (end >= elements.player.currentTime) bufferedSeconds = Math.max(bufferedSeconds, end - Math.max(start, elements.player.currentTime));
+  }
+  const payload = {
+    itemId: state.selectedId,
+    event,
+    speedKibS: Number.isFinite(stats.speed) ? stats.speed : null,
+    bufferedSeconds,
+    decodedFrames: Number.isFinite(stats.decodedFrames) ? stats.decodedFrames : null,
+    droppedFrames: Number.isFinite(stats.droppedFrames) ? stats.droppedFrames : null,
+    readyState: elements.player.readyState,
+    networkState: elements.player.networkState
+  };
+  api("/api/playback-diagnostics", { method: "POST", body: JSON.stringify(payload) }).catch(() => {});
+}
+
+for (const event of ["waiting", "stalled", "playing"]) {
+  elements.player.addEventListener(event, () => reportPlaybackDiagnostics(lastPlaybackStats, event));
+}
+
 function playItem(item) {
   if (!Number.isInteger(item.id)) {
     showStatus("This playlist entry does not have a stream URL.", true);
@@ -271,6 +301,8 @@ function playItem(item) {
   }
   state.selectedId = item.id;
   state.selectedItem = item;
+  lastPlaybackDiagnosticAt = 0;
+  lastPlaybackStats = {};
   renderRecordingStatus(recordingInfo);
   for (const channel of elements.grid.querySelectorAll(".channel-row")) {
     const selected = Number(channel.dataset.streamId) === item.id;
@@ -295,14 +327,19 @@ function playItem(item) {
       {
         enableWorker: true,
         enableStashBuffer: true,
-        stashInitialSize: 384 * 1024,
+        stashInitialSize: 1024 * 1024,
         liveBufferLatencyChasing: true,
-        liveBufferLatencyMaxLatency: 3,
-        liveBufferLatencyMinRemain: 1
+        liveBufferLatencyMaxLatency: 6,
+        liveBufferLatencyMinRemain: 2
       }
     );
     mpegtsPlayer.on(window.mpegts.Events.ERROR, () => {
       elements.playerMessage.textContent = "The stream could not be decoded. It may be unavailable or use an unsupported video codec.";
+      reportPlaybackDiagnostics(lastPlaybackStats, "error");
+    });
+    mpegtsPlayer.on(window.mpegts.Events.STATISTICS_INFO, stats => {
+      lastPlaybackStats = stats;
+      reportPlaybackDiagnostics(stats);
     });
     mpegtsPlayer.attachMediaElement(elements.player);
     mpegtsPlayer.load();

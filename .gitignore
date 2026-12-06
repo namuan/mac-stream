@@ -6,6 +6,7 @@ venv/
 node_modules/
 
 cache/
+logs/
 *.m3u
 *.m3u8
 .macstream/

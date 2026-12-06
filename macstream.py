@@ -18,6 +18,7 @@ Usage:
 import hashlib
 import json
 import logging
+import math
 import re
 import shutil
 import signal
@@ -28,6 +29,7 @@ import time
 import webbrowser
 from argparse import ArgumentParser, RawDescriptionHelpFormatter
 from collections import Counter
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -37,6 +39,8 @@ from werkzeug.serving import make_server
 
 BASE_DIR = Path(__file__).resolve().parent
 WEB_DIR = BASE_DIR / "web"
+LOG_DIR = BASE_DIR / "logs"
+LOG_FILE = LOG_DIR / "macstream.log"
 CONFIG_DIR = Path.home() / ".macstream"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 CACHE_DIR = BASE_DIR / "cache"
@@ -48,17 +52,50 @@ PAGE_SIZE_DEFAULT = 100
 PAGE_SIZE_MAX = 200
 
 
+class TransferMeter:
+    def __init__(self, stage, item_id):
+        self.stage = stage
+        self.item_id = item_id
+        self.sample_started = time.monotonic()
+        self.last_chunk = self.sample_started
+        self.sample_bytes = 0
+        self.max_gap = 0
+
+    def add(self, size):
+        now = time.monotonic()
+        self.sample_bytes += size
+        self.max_gap = max(self.max_gap, now - self.last_chunk)
+        self.last_chunk = now
+        elapsed = now - self.sample_started
+        if elapsed >= 10:
+            self.log(elapsed)
+
+    def log(self, elapsed):
+        if self.sample_bytes:
+            rate = self.sample_bytes / max(elapsed, 0.001) / 1024
+            logging.debug("stream transfer stage=%s id=%d rate_kib_s=%.1f max_gap_s=%.2f bytes=%d", self.stage, self.item_id, rate, self.max_gap, self.sample_bytes)
+        self.sample_started = time.monotonic()
+        self.sample_bytes = 0
+        self.max_gap = 0
+
+    def finish(self):
+        elapsed = time.monotonic() - self.sample_started
+        self.log(elapsed)
+
+
 def setup_logging(verbosity):
     logging_level = logging.WARNING
     if verbosity == 1:
         logging_level = logging.INFO
     elif verbosity >= 2:
         logging_level = logging.DEBUG
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(
-        handlers=[logging.StreamHandler()],
+        handlers=[logging.StreamHandler(), RotatingFileHandler(LOG_FILE, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")],
         format="%(asctime)s - %(filename)s:%(lineno)d - %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
         level=logging_level,
+        force=True,
     )
     logging.captureWarnings(capture=True)
     for noisy in ("urllib3", "requests", "charset_normalizer", "chardet", "werkzeug"):
@@ -584,6 +621,32 @@ def get_items():
     return jsonify({"items": public_page, "offset": offset, "limit": limit, "total": total})
 
 
+@app.post("/api/playback-diagnostics")
+def playback_diagnostics():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or type(data.get("itemId")) is not int:
+        return json_error("Invalid playback diagnostics.", 400)
+    event = data.get("event", "stats")
+    if event not in {"stats", "waiting", "stalled", "playing", "error"}:
+        return json_error("Invalid playback event.", 400)
+    numeric_fields = ("speedKibS", "bufferedSeconds", "decodedFrames", "droppedFrames", "readyState", "networkState")
+    values = {}
+    for field in numeric_fields:
+        value = data.get(field)
+        if value is not None and (not isinstance(value, (int, float)) or not math.isfinite(value)):
+            return json_error("Invalid playback diagnostics.", 400)
+        values[field] = value
+    with state.lock:
+        if data["itemId"] < 0 or data["itemId"] >= len(state.items):
+            return json_error("Channel not found.", 404)
+        channel = state.items[data["itemId"]]["name"]
+    logging.debug(
+        "playback diagnostic id=%d channel=%r event=%s speed_kib_s=%s buffered_s=%s decoded=%s dropped=%s ready=%s network=%s",
+        data["itemId"], channel, event, values["speedKibS"], values["bufferedSeconds"], values["decodedFrames"], values["droppedFrames"], values["readyState"], values["networkState"],
+    )
+    return jsonify({"logged": True})
+
+
 @app.get("/api/stream/<int:item_id>")
 def proxy_stream(item_id):
     with state.lock:
@@ -621,13 +684,16 @@ def proxy_stream(item_id):
         logging.debug("started FFmpeg audio conversion for stream %d", item_id)
 
         def feed_transcoder():
+            meter = TransferMeter("upstream", item_id)
             try:
                 for chunk in upstream.iter_content(chunk_size=64 * 1024):
                     if chunk:
+                        meter.add(len(chunk))
                         transcoder.stdin.write(chunk)
             except (OSError, requests.RequestException) as exc:
                 logging.debug("transcoder input ended (%s)", type(exc).__name__)
             finally:
+                meter.finish()
                 try:
                     transcoder.stdin.close()
                 except OSError:
@@ -637,13 +703,16 @@ def proxy_stream(item_id):
         threading.Thread(target=feed_transcoder, daemon=True).start()
 
         def relay_transcoded():
+            meter = TransferMeter("client-output", item_id)
             try:
                 while True:
                     chunk = transcoder.stdout.read(64 * 1024)
                     if not chunk:
                         break
+                    meter.add(len(chunk))
                     yield chunk
             finally:
+                meter.finish()
                 upstream.close()
                 if transcoder.poll() is None:
                     transcoder.terminate()
@@ -663,13 +732,16 @@ def proxy_stream(item_id):
             response_headers[header] = value
 
     def relay():
+        meter = TransferMeter("native-client", item_id)
         try:
             for chunk in upstream.iter_content(chunk_size=64 * 1024):
                 if chunk:
+                    meter.add(len(chunk))
                     yield chunk
         except requests.RequestException as exc:
             logging.error("stream relay interrupted (%s)", type(exc).__name__)
         finally:
+            meter.finish()
             upstream.close()
 
     return Response(stream_with_context(relay()), status=upstream.status_code, headers=response_headers, direct_passthrough=True)

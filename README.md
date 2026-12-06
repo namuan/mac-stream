@@ -31,7 +31,7 @@ Useful options:
 ./macstream.py -vv
 ```
 
-`--refresh` fetches a fresh playlist at startup. `--reset` removes saved connection details. `-v` and `-vv` enable info and debug logging.
+`--refresh` fetches a fresh playlist at startup. `--reset` removes saved connection details. `-v` and `-vv` enable info and debug logging. Logs are written to `logs/macstream.log` and rotate at 5 MB, keeping three backups; the directory is Git-ignored.
 
 ## Data and privacy
 
@@ -43,7 +43,7 @@ Useful options:
 
 ## Playback notes
 
-Playback support depends on the selected stream's container, codecs, and browser. MPEG-TS streams are relayed through FFmpeg, which converts audio to AAC and copies video without re-encoding it. Unsupported video codecs may still fail to play. MP4/M4V are generally supported by current browsers; MKV, AVI, and other formats may not be.
+Playback support depends on the selected stream's container, codecs, and browser. MPEG-TS streams are relayed through FFmpeg, which converts audio to AAC and copies video without re-encoding it. Unsupported video codecs may still fail to play. MP4/M4V are generally supported by current browsers; MKV, AVI, and other formats may not. Run MacStream with `-vv` to log periodic upstream/client transfer rates and gaps, plus browser download speed, buffered seconds, dropped frames, and waiting/stalled events for playback diagnosis.
 
 ## Development
 
