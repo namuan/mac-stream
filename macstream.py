@@ -15,6 +15,7 @@ Usage:
 ./macstream.py --refresh
 ./macstream.py --reset
 """
+import hashlib
 import json
 import logging
 import re
@@ -83,7 +84,10 @@ def load_config():
     if not isinstance(data, dict):
         logging.warning("ignoring malformed credentials file")
         return {}
-    return {key: str(data.get(key) or "") for key in CONFIG_KEYS}
+    config = {key: str(data.get(key) or "") for key in CONFIG_KEYS}
+    favorites = data.get("favorites", [])
+    config["favorites"] = list(dict.fromkeys(value for value in favorites if isinstance(value, str))) if isinstance(favorites, list) else []
+    return config
 
 
 def save_config(config):
@@ -278,11 +282,21 @@ def assets(filename):
 @app.get("/api/state")
 def get_state():
     with state.lock:
+        favorite_keys = set(state.config.get("favorites", []))
+        favorites = [
+            {
+                **{key: item[key] for key in ("id", "name", "category", "logo", "streamType")},
+                "favoriteKey": hashlib.sha256(item["url"].encode("utf-8")).hexdigest(),
+            }
+            for item in state.items
+            if hashlib.sha256(item["url"].encode("utf-8")).hexdigest() in favorite_keys
+        ]
         return jsonify({
             "configured": all(state.config.get(key) for key in CONFIG_KEYS),
             "hasCache": state.cache_loaded,
             "total": len(state.items),
             "categories": state.categories(),
+            "favorites": favorites,
             "error": state.last_error,
         })
 
@@ -297,11 +311,33 @@ def put_credentials():
         return json_error("Server URL, username, and password are required.", 400)
     if not re.match(r"^https?://", config["url"], re.IGNORECASE):
         return json_error("Server URL must start with http:// or https://.", 400)
-    save_config(config)
     with state.lock:
+        config["favorites"] = state.config.get("favorites", [])
+        save_config(config)
         state.config = config
     logging.info("credentials updated")
     return jsonify({"saved": True})
+
+
+@app.put("/api/favorites/<favorite_key>")
+def put_favorite(favorite_key):
+    if not re.fullmatch(r"[a-f0-9]{64}", favorite_key):
+        return json_error("Invalid favorite.", 400)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not isinstance(data.get("favorite"), bool):
+        return json_error("Expected a favorite boolean.", 400)
+    with state.lock:
+        item_exists = any(hashlib.sha256(item["url"].encode("utf-8")).hexdigest() == favorite_key for item in state.items)
+        if not item_exists:
+            return json_error("Channel not found.", 404)
+        favorites = set(state.config.get("favorites", []))
+        if data["favorite"]:
+            favorites.add(favorite_key)
+        else:
+            favorites.discard(favorite_key)
+        state.config["favorites"] = sorted(favorites)
+        save_config(state.config)
+    return jsonify({"saved": True, "favorite": data["favorite"]})
 
 
 @app.post("/api/refresh")
@@ -346,8 +382,13 @@ def get_items():
             items = [item for item in items if query in item["name"].casefold() or query in item["category"].casefold()]
         total = len(items)
         page = items[offset : offset + limit]
+        favorite_keys = set(state.config.get("favorites", []))
         public_page = [
-            {key: item[key] for key in ("id", "name", "category", "logo", "streamType")}
+            {
+                **{key: item[key] for key in ("id", "name", "category", "logo", "streamType")},
+                "favoriteKey": hashlib.sha256(item["url"].encode("utf-8")).hexdigest(),
+                "favorite": hashlib.sha256(item["url"].encode("utf-8")).hexdigest() in favorite_keys,
+            }
             for item in page
         ]
     return jsonify({"items": public_page, "offset": offset, "limit": limit, "total": total})

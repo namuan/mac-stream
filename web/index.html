@@ -17,6 +17,7 @@
       <button id="refresh-button" class="button primary" type="button"><span aria-hidden="true">↻</span> Refresh</button>
     </div>
   </header>
+  <section id="favorites" class="favorites-bar" aria-label="Favorite channels" hidden></section>
 
   <section id="connection-panel" class="connection-panel" hidden>
     <div class="panel-heading">
@@ -37,12 +38,14 @@
       <div class="pane-heading"><p class="eyebrow">LIBRARY</p><h1>Categories</h1></div>
       <nav id="categories" class="category-list" aria-label="Playlist categories"></nav>
     </aside>
+    <div class="resize-handle" role="separator" aria-orientation="vertical" aria-label="Resize categories column" tabindex="0"></div>
 
     <section class="pane channels-pane">
       <div class="pane-heading"><p class="eyebrow">BROWSE</p><h1>Channels</h1><p id="result-count" class="result-count">Loading…</p></div>
       <div id="grid" class="channel-list" aria-live="polite"></div>
       <div class="load-more-wrap"><button id="load-more" class="button secondary" type="button" hidden>Load more</button></div>
     </section>
+    <div class="resize-handle" role="separator" aria-orientation="vertical" aria-label="Resize channels column" tabindex="0"></div>
 
     <section id="player-panel" class="pane player-pane">
       <div class="player-heading">

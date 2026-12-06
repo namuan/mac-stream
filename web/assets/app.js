@@ -1,9 +1,10 @@
 const pageSize = 100;
-const state = { category: "All", query: "", offset: 0, total: 0, categories: [], configured: false, loading: false, searchTimer: null, selectedId: null };
+const state = { category: "All", query: "", offset: 0, total: 0, categories: [], favorites: [], configured: false, loading: false, searchTimer: null, selectedId: null };
 let mpegtsPlayer = null;
 const elements = {
   categories: document.querySelector("#categories"),
   grid: document.querySelector("#grid"),
+  favorites: document.querySelector("#favorites"),
   count: document.querySelector("#result-count"),
   status: document.querySelector("#status"),
   search: document.querySelector("#search"),
@@ -88,14 +89,17 @@ function safeLogoUrl(value) {
 }
 
 function makeChannelButton(item) {
-  const button = document.createElement("button");
+  const row = document.createElement("div");
   const selected = item.id === state.selectedId;
-  button.type = "button";
-  button.className = `channel-row${selected ? " selected" : ""}`;
-  button.setAttribute("aria-label", `Play ${item.name || "unnamed channel"}`);
-  button.setAttribute("aria-pressed", String(selected));
-  button.dataset.streamId = item.id;
-  button.addEventListener("click", () => playItem(item));
+  row.className = `channel-row${selected ? " selected" : ""}`;
+  row.dataset.streamId = item.id;
+  row.dataset.favoriteKey = item.favoriteKey;
+  const play = document.createElement("button");
+  play.type = "button";
+  play.className = "channel-play";
+  play.setAttribute("aria-label", `Play ${item.name || "unnamed channel"}`);
+  play.setAttribute("aria-pressed", String(selected));
+  play.addEventListener("click", () => playItem(item));
   const logo = document.createElement("span");
   logo.className = "channel-logo";
   const initial = document.createElement("span");
@@ -116,8 +120,72 @@ function makeChannelButton(item) {
   name.className = "channel-name";
   name.textContent = item.name || "Unnamed channel";
   name.title = item.name || "Unnamed channel";
-  button.append(logo, name);
-  return button;
+  play.append(logo, name);
+  const star = document.createElement("button");
+  star.type = "button";
+  star.className = `favorite-toggle${item.favorite ? " active" : ""}`;
+  star.textContent = "★";
+  star.setAttribute("aria-label", `${item.favorite ? "Remove" : "Add"} ${item.name || "unnamed channel"} ${item.favorite ? "from" : "to"} favorites`);
+  star.setAttribute("aria-pressed", String(item.favorite));
+  star.addEventListener("click", () => toggleFavorite(item, star));
+  row.append(play, star);
+  return row;
+}
+
+function renderFavorites() {
+  const fragment = document.createDocumentFragment();
+  const heading = document.createElement("span");
+  heading.className = "favorites-heading";
+  heading.textContent = "FAVORITES";
+  fragment.append(heading);
+  for (const item of state.favorites) {
+    const chip = document.createElement("div");
+    chip.className = "favorite-chip";
+    const pill = document.createElement("button");
+    pill.type = "button";
+    pill.className = "favorite-pill";
+    pill.textContent = item.name || "Unnamed channel";
+    pill.title = item.category || item.name || "Favorite channel";
+    pill.addEventListener("click", () => playItem(item));
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "favorite-remove";
+    remove.textContent = "×";
+    remove.setAttribute("aria-label", `Remove ${item.name || "unnamed channel"} from favorites`);
+    remove.setAttribute("aria-pressed", "true");
+    remove.addEventListener("click", () => toggleFavorite(item, remove));
+    chip.append(pill, remove);
+    fragment.append(chip);
+  }
+  elements.favorites.replaceChildren(fragment);
+  elements.favorites.hidden = state.favorites.length === 0;
+}
+
+async function toggleFavorite(item, button) {
+  button.disabled = true;
+  try {
+    const favorite = button.getAttribute("aria-pressed") !== "true";
+    await api(`/api/favorites/${item.favoriteKey}`, { method: "PUT", body: JSON.stringify({ favorite }) });
+    item.favorite = favorite;
+    button.classList.toggle("active", favorite);
+    button.setAttribute("aria-pressed", String(favorite));
+    button.setAttribute("aria-label", `${favorite ? "Remove" : "Add"} ${item.name || "unnamed channel"} ${favorite ? "from" : "to"} favorites`);
+    for (const row of elements.grid.querySelectorAll(".channel-row")) {
+      if (row.dataset.favoriteKey !== item.favoriteKey) continue;
+      const star = row.querySelector(".favorite-toggle");
+      star.classList.toggle("active", favorite);
+      star.setAttribute("aria-pressed", String(favorite));
+      star.setAttribute("aria-label", `${favorite ? "Remove" : "Add"} ${item.name || "unnamed channel"} ${favorite ? "from" : "to"} favorites`);
+    }
+    const existing = state.favorites.findIndex(entry => entry.favoriteKey === item.favoriteKey);
+    if (favorite && existing < 0) state.favorites.push({ ...item });
+    if (!favorite && existing >= 0) state.favorites.splice(existing, 1);
+    renderFavorites();
+  } catch (error) {
+    showStatus(error.message, true);
+  } finally {
+    button.disabled = false;
+  }
 }
 
 function playItem(item) {
@@ -129,7 +197,7 @@ function playItem(item) {
   for (const channel of elements.grid.querySelectorAll(".channel-row")) {
     const selected = Number(channel.dataset.streamId) === item.id;
     channel.classList.toggle("selected", selected);
-    channel.setAttribute("aria-pressed", String(selected));
+    channel.querySelector(".channel-play").setAttribute("aria-pressed", String(selected));
   }
   elements.playerTitle.textContent = item.name || "Unnamed channel";
   elements.playerCategory.textContent = item.category || "Uncategorized";
@@ -197,7 +265,7 @@ function closePlayer() {
   state.selectedId = null;
   for (const channel of elements.grid.querySelectorAll(".channel-row")) {
     channel.classList.remove("selected");
-    channel.setAttribute("aria-pressed", "false");
+    channel.querySelector(".channel-play").setAttribute("aria-pressed", "false");
   }
 }
 
@@ -251,7 +319,9 @@ async function loadState() {
     const result = await api("/api/state");
     state.configured = result.configured;
     state.categories = result.categories;
+    state.favorites = result.favorites;
     renderCategories();
+    renderFavorites();
     if (!state.configured) {
       setConnectionPanel(true);
       elements.connectionHint.textContent = "Enter all three details to save this connection.";
@@ -263,7 +333,9 @@ async function loadState() {
           await api("/api/refresh", { method: "POST", body: "{}" });
           const updated = await api("/api/state");
           state.categories = updated.categories;
+          state.favorites = updated.favorites;
           renderCategories();
+          renderFavorites();
           result.error = updated.error;
           result.hasCache = updated.hasCache;
         } catch (error) {
@@ -297,7 +369,9 @@ elements.refresh.addEventListener("click", async () => {
     const result = await api("/api/refresh", { method: "POST", body: "{}" });
     const current = await api("/api/state");
     state.categories = current.categories;
+    state.favorites = current.favorites;
     renderCategories();
+    renderFavorites();
     await loadPage(false);
     showStatus(`Playlist refreshed · ${result.total.toLocaleString()} channels`);
   } catch (error) {
@@ -319,6 +393,52 @@ elements.closeConnection.addEventListener("click", () => {
 });
 elements.more.addEventListener("click", () => loadPage(true));
 elements.closePlayer.addEventListener("click", closePlayer);
+
+function resizeColumn(column, width) {
+  const layout = document.querySelector(".three-pane-layout");
+  const handles = [...layout.querySelectorAll(".resize-handle")];
+  const category = layout.children[0];
+  const channels = layout.children[2];
+  const layoutWidth = layout.clientWidth;
+  const categoryWidth = category.getBoundingClientRect().width;
+  const channelsWidth = channels.getBoundingClientRect().width;
+  const minimum = column === 0 ? 140 : 180;
+  const otherWidth = column === 0 ? channelsWidth : categoryWidth;
+  const maximum = layoutWidth - 16 - otherWidth - 240;
+  const adjusted = Math.max(minimum, Math.min(width, maximum));
+  layout.style.setProperty(column === 0 ? "--category-width" : "--channels-width", `${adjusted / layoutWidth * 100}%`);
+  handles[column].setAttribute("aria-valuenow", String(Math.round(adjusted)));
+  handles[column].setAttribute("aria-valuemin", String(minimum));
+  handles[column].setAttribute("aria-valuemax", String(Math.round(maximum)));
+}
+
+for (const [index, handle] of [...document.querySelectorAll(".resize-handle")].entries()) {
+  handle.addEventListener("pointerdown", event => {
+    const pane = handle.previousElementSibling;
+    const startWidth = pane.getBoundingClientRect().width;
+    const startX = event.clientX;
+    handle.classList.add("dragging");
+    handle.setPointerCapture(event.pointerId);
+    handle.addEventListener("pointermove", move);
+    handle.addEventListener("pointerup", finish, { once: true });
+    handle.addEventListener("pointercancel", finish, { once: true });
+    function move(moveEvent) {
+      resizeColumn(index, startWidth + moveEvent.clientX - startX);
+    }
+    function finish() {
+      handle.classList.remove("dragging");
+      handle.removeEventListener("pointermove", move);
+    }
+  });
+  handle.addEventListener("keydown", event => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    const pane = handle.previousElementSibling;
+    const direction = event.key === "ArrowRight" ? 12 : -12;
+    resizeColumn(index, pane.getBoundingClientRect().width + direction);
+  });
+}
+
 elements.player.addEventListener("error", () => {
   if (elements.player.hidden) return;
   elements.playerMessage.textContent = "This browser could not play the selected stream or its video codec. Try another channel or a browser with support for this format.";
@@ -340,7 +460,9 @@ elements.form.addEventListener("submit", async event => {
     const result = await api("/api/refresh", { method: "POST", body: "{}" });
     const current = await api("/api/state");
     state.categories = current.categories;
+    state.favorites = current.favorites;
     renderCategories();
+    renderFavorites();
     await loadPage(false);
     showStatus(`Playlist loaded · ${result.total.toLocaleString()} channels`);
     elements.form.reset();
