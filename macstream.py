@@ -20,9 +20,11 @@ import json
 import logging
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
+import time
 import webbrowser
 from argparse import ArgumentParser, RawDescriptionHelpFormatter
 from collections import Counter
@@ -39,6 +41,7 @@ CONFIG_DIR = Path.home() / ".macstream"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 CACHE_DIR = BASE_DIR / "cache"
 CACHE_FILE = CACHE_DIR / "playlist.m3u"
+RECORDINGS_DIR = CONFIG_DIR / "recordings"
 CONFIG_KEYS = ("url", "username", "password")
 ATTR_RE = re.compile(r'([\w-]+)="([^"]*)"')
 PAGE_SIZE_DEFAULT = 100
@@ -231,6 +234,96 @@ class PlaylistState:
 
 state = PlaylistState()
 app = Flask(__name__)
+recording_lock = threading.RLock()
+recording = {
+    "status": "idle",
+    "channel": "",
+    "started_at": 0,
+    "temp_path": None,
+    "output_path": None,
+    "process": None,
+    "upstream": None,
+    "thread": None,
+    "stop_requested": False,
+    "error": "",
+}
+
+
+def recording_status():
+    with recording_lock:
+        status = recording["status"]
+        elapsed = max(0, int(time.time() - recording["started_at"])) if recording["started_at"] else 0
+        return {
+            "status": status,
+            "channel": recording["channel"],
+            "elapsed": elapsed,
+            "filePath": str(recording["output_path"]) if status == "completed" and recording["output_path"] else "",
+            "error": recording["error"],
+        }
+
+
+def run_recording(upstream, process, temp_path, output_path):
+    input_error = ""
+    final_status = "failed"
+    final_error = "The stream ended before FFmpeg could create a playable recording."
+    try:
+        for chunk in upstream.iter_content(chunk_size=64 * 1024):
+            if chunk:
+                process.stdin.write(chunk)
+    except (OSError, requests.RequestException) as exc:
+        input_error = type(exc).__name__
+    finally:
+        upstream.close()
+        try:
+            process.stdin.close()
+        except OSError:
+            pass
+    return_code = process.wait()
+    with recording_lock:
+        stopped = recording["stop_requested"]
+    try:
+        if temp_path.exists() and temp_path.stat().st_size > 0 and (return_code == 0 or stopped and return_code in {-signal.SIGINT, 255}):
+            temp_path.replace(output_path)
+            output_path.chmod(0o600)
+            final_status = "completed"
+            final_error = ""
+            logging.info("recording completed: %s", output_path.name)
+        else:
+            temp_path.unlink(missing_ok=True)
+            logging.error("recording failed (ffmpeg exit %s, input %s)", return_code, input_error or "complete")
+    except OSError:
+        temp_path.unlink(missing_ok=True)
+        output_path.unlink(missing_ok=True)
+        final_error = "Could not finalize the recording file."
+        logging.exception("could not finalize recording")
+    with recording_lock:
+        recording["status"] = final_status
+        recording["error"] = final_error
+        recording["process"] = None
+        recording["upstream"] = None
+        recording["thread"] = None
+
+
+def shutdown_recording():
+    with recording_lock:
+        if recording["status"] not in {"recording", "stopping"}:
+            return
+        recording["status"] = "stopping"
+        recording["stop_requested"] = True
+        process = recording["process"]
+        upstream = recording["upstream"]
+        worker = recording["thread"]
+    upstream.close()
+    worker.join(timeout=10)
+    if worker.is_alive():
+        try:
+            process.send_signal(signal.SIGINT)
+        except ProcessLookupError:
+            pass
+        worker.join(timeout=5)
+    if worker.is_alive():
+        process.kill()
+        worker.join(timeout=5)
 
 
 def json_error(message, status):
@@ -338,6 +431,103 @@ def put_favorite(favorite_key):
         state.config["favorites"] = sorted(favorites)
         save_config(state.config)
     return jsonify({"saved": True, "favorite": data["favorite"]})
+
+
+@app.get("/api/recording")
+def get_recording():
+    return jsonify(recording_status())
+
+
+@app.post("/api/recording/start")
+def start_recording():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or type(data.get("itemId")) is not int:
+        return json_error("Select a channel before starting a recording.", 400)
+    if not shutil.which("ffmpeg"):
+        return json_error("FFmpeg is required to record streams. Install FFmpeg and restart MacStream.", 503)
+    with state.lock:
+        if data["itemId"] < 0 or data["itemId"] >= len(state.items):
+            return json_error("Channel not found.", 404)
+        item = dict(state.items[data["itemId"]])
+    with recording_lock:
+        if recording["status"] in {"starting", "recording", "stopping"}:
+            return json_error("A recording is already active.", 409)
+        recording.update({
+            "status": "starting",
+            "channel": item["name"] or "Unnamed channel",
+            "started_at": time.time(),
+            "temp_path": None,
+            "output_path": None,
+            "process": None,
+            "upstream": None,
+            "thread": None,
+            "stop_requested": False,
+            "error": "",
+        })
+    upstream = None
+    temp_path = None
+    output_path = None
+    try:
+        upstream = requests.get(item["url"], headers={"Accept-Encoding": "identity"}, stream=True, timeout=(10, 60))
+        upstream.raise_for_status()
+        RECORDINGS_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        RECORDINGS_DIR.chmod(0o700)
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", item["name"]).strip("._-")[:80] or "channel"
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        file_name = f"{safe_name}-{stamp}-{time.time_ns() % 1000000:06d}.mp4"
+        output_path = RECORDINGS_DIR / file_name
+        temp_path = RECORDINGS_DIR / f".{file_name}.partial.mp4"
+        process = subprocess.Popen(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-nostdin", "-i", "pipe:0", "-map", "0:v:0?", "-map", "0:a:0?", "-sn", "-dn", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-f", "mp4", str(temp_path)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+        )
+    except requests.RequestException as exc:
+        if upstream:
+            upstream.close()
+        with recording_lock:
+            recording["status"] = "failed"
+            recording["error"] = "Could not connect to this stream."
+        logging.error("recording source request failed (%s)", type(exc).__name__)
+        return json_error("Could not connect to this stream.", 502)
+    except OSError:
+        if upstream:
+            upstream.close()
+        if temp_path:
+            temp_path.unlink(missing_ok=True)
+        with recording_lock:
+            recording["status"] = "failed"
+            recording["error"] = "Could not start the recording."
+        logging.exception("could not start recording")
+        return json_error("Could not start the recording. Check that FFmpeg can encode H.264 and AAC.", 503)
+    with recording_lock:
+        recording.update({
+            "status": "recording",
+            "temp_path": temp_path,
+            "output_path": output_path,
+            "process": process,
+            "upstream": upstream,
+        })
+        worker = threading.Thread(target=run_recording, args=(upstream, process, temp_path, output_path), daemon=True)
+        recording["thread"] = worker
+        worker.start()
+    logging.info("recording started for channel %d", item["id"])
+    return jsonify(recording_status())
+
+
+@app.post("/api/recording/stop")
+def stop_recording():
+    with recording_lock:
+        if recording["status"] != "recording":
+            return json_error("There is no active recording to stop.", 409)
+        recording["status"] = "stopping"
+        recording["stop_requested"] = True
+        upstream = recording["upstream"]
+    upstream.close()
+    logging.info("recording stop requested")
+    return jsonify(recording_status())
 
 
 @app.post("/api/refresh")
@@ -514,6 +704,7 @@ def main(args):
     except KeyboardInterrupt:
         logging.info("stopping local web server")
     finally:
+        shutdown_recording()
         server.server_close()
 
 

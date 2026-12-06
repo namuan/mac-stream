@@ -83,6 +83,10 @@ button, input { font: inherit; }
 .player-empty p { margin: 12px 0 0; font-size: 13px; }
 .play-mark { display: grid; place-items: center; width: 54px; height: 54px; padding-left: 4px; border: 1px solid #ffffff22; border-radius: 50%; color: #a8abb4; font-size: 18px; }
 .player-message { flex: 0 0 auto; min-height: 0; margin: 0; padding-top: 8px; color: #b6bbc5; font-size: 12px; }
+.recording-controls { flex: 0 0 auto; padding-top: 12px; }
+.recording-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.recording-status { min-height: 0; margin: 7px 0 0; color: #b6bbc5; font-size: 12px; overflow-wrap: anywhere; }
+.recording-status:empty { display: none; }
 .status { position: fixed; z-index: 5; top: 77px; left: 50%; width: min(720px, calc(100% - 28px)); padding: 11px 14px; transform: translateX(-50%); border: 1px solid #dce8f7; border-radius: 8px; background: #f0f7ff; color: #355578; font-size: 13px; box-shadow: 0 4px 18px #1018281a; }
 .status.error { border-color: #f0d0cb; background: #fff4f2; color: #9c3425; }
 .connection-panel { position: fixed; z-index: 4; top: 78px; left: 50%; width: min(840px, calc(100% - 28px)); margin: 0; padding: 21px 23px 19px; transform: translateX(-50%); border: 1px solid var(--border); border-radius: 12px; background: white; box-shadow: 0 8px 28px #15253b30; }

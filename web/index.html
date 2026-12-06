@@ -56,6 +56,10 @@
       <div id="player-empty" class="player-empty"><div class="play-mark">▶</div><p>Playback will appear here</p></div>
       <video id="video-player" controls playsinline preload="metadata" hidden></video>
       <p id="player-message" class="player-message" role="status" aria-live="polite"></p>
+      <div class="recording-controls">
+        <div class="recording-actions"><button id="start-recording" class="button secondary" type="button" disabled>Start recording</button><button id="stop-recording" class="button secondary" type="button" hidden>Stop recording</button></div>
+        <p id="recording-status" class="recording-status" role="status" aria-live="polite"></p>
+      </div>
     </section>
   </main>
 </body>

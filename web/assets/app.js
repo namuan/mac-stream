@@ -1,6 +1,8 @@
 const pageSize = 100;
-const state = { category: "All", query: "", categoryQuery: "", offset: 0, total: 0, categories: [], favorites: [], configured: false, loading: false, searchTimer: null, selectedId: null };
+const state = { category: "All", query: "", categoryQuery: "", offset: 0, total: 0, categories: [], favorites: [], configured: false, loading: false, searchTimer: null, selectedId: null, selectedItem: null };
 let mpegtsPlayer = null;
+let recordingInfo = { status: "idle", channel: "", elapsed: 0, filePath: "", error: "" };
+let recordingPollTimer = null;
 const elements = {
   categories: document.querySelector("#categories"),
   grid: document.querySelector("#grid"),
@@ -22,7 +24,10 @@ const elements = {
   playerTitle: document.querySelector("#player-title"),
   playerCategory: document.querySelector("#player-category"),
   playerMessage: document.querySelector("#player-message"),
-  closePlayer: document.querySelector("#close-player")
+  closePlayer: document.querySelector("#close-player"),
+  startRecording: document.querySelector("#start-recording"),
+  stopRecording: document.querySelector("#stop-recording"),
+  recordingStatus: document.querySelector("#recording-status")
 };
 
 async function api(path, options = {}) {
@@ -191,12 +196,82 @@ async function toggleFavorite(item, button) {
   }
 }
 
+function renderRecordingStatus(info) {
+  recordingInfo = info;
+  const active = ["starting", "recording", "stopping"].includes(info.status);
+  elements.startRecording.disabled = !Number.isInteger(state.selectedId) || active;
+  elements.stopRecording.hidden = info.status !== "recording";
+  elements.stopRecording.disabled = info.status === "stopping";
+  if (info.status === "recording") {
+    const minutes = String(Math.floor(info.elapsed / 60)).padStart(2, "0");
+    const seconds = String(info.elapsed % 60).padStart(2, "0");
+    elements.recordingStatus.textContent = `Recording ${info.channel} · ${minutes}:${seconds}`;
+  } else if (info.status === "starting") {
+    elements.recordingStatus.textContent = `Starting recording ${info.channel}…`;
+  } else if (info.status === "stopping") {
+    elements.recordingStatus.textContent = "Finalizing playable MP4…";
+  } else if (info.status === "completed") {
+    const filePath = info.filePath || (info.fileName ? `~/.macstream/recordings/${info.fileName}` : "");
+    elements.recordingStatus.textContent = filePath
+      ? `Recording ready · ${filePath}`
+      : "Recording finished. Restart MacStream to display its path.";
+  } else if (info.status === "failed") {
+    elements.recordingStatus.textContent = info.error || "Recording failed.";
+  } else {
+    elements.recordingStatus.textContent = "";
+  }
+}
+
+async function pollRecordingStatus() {
+  try {
+    const info = await api("/api/recording");
+    renderRecordingStatus(info);
+    clearTimeout(recordingPollTimer);
+    if (["starting", "recording", "stopping"].includes(info.status)) {
+      recordingPollTimer = setTimeout(pollRecordingStatus, 1000);
+    }
+  } catch (error) {
+    elements.recordingStatus.textContent = error.message;
+  }
+}
+
+async function beginRecording() {
+  if (!Number.isInteger(state.selectedId)) return;
+  elements.startRecording.disabled = true;
+  try {
+    const info = await api("/api/recording/start", {
+      method: "POST",
+      body: JSON.stringify({ itemId: state.selectedId })
+    });
+    renderRecordingStatus(info);
+    pollRecordingStatus();
+  } catch (error) {
+    elements.recordingStatus.textContent = error.message;
+    elements.startRecording.disabled = false;
+  }
+}
+
+async function endRecording() {
+  elements.stopRecording.disabled = true;
+  try {
+    const info = await api("/api/recording/stop", { method: "POST", body: "{}" });
+    renderRecordingStatus(info);
+    if (state.selectedItem) playItem(state.selectedItem);
+    pollRecordingStatus();
+  } catch (error) {
+    elements.recordingStatus.textContent = error.message;
+    elements.stopRecording.disabled = false;
+  }
+}
+
 function playItem(item) {
   if (!Number.isInteger(item.id)) {
     showStatus("This playlist entry does not have a stream URL.", true);
     return;
   }
   state.selectedId = item.id;
+  state.selectedItem = item;
+  renderRecordingStatus(recordingInfo);
   for (const channel of elements.grid.querySelectorAll(".channel-row")) {
     const selected = Number(channel.dataset.streamId) === item.id;
     channel.classList.toggle("selected", selected);
@@ -266,6 +341,8 @@ function closePlayer() {
   elements.playerEmpty.hidden = false;
   elements.closePlayer.hidden = true;
   state.selectedId = null;
+  state.selectedItem = null;
+  renderRecordingStatus(recordingInfo);
   for (const channel of elements.grid.querySelectorAll(".channel-row")) {
     channel.classList.remove("selected");
     channel.querySelector(".channel-play").setAttribute("aria-pressed", "false");
@@ -401,6 +478,8 @@ elements.closeConnection.addEventListener("click", () => {
 });
 elements.more.addEventListener("click", () => loadPage(true));
 elements.closePlayer.addEventListener("click", closePlayer);
+elements.startRecording.addEventListener("click", beginRecording);
+elements.stopRecording.addEventListener("click", endRecording);
 
 function resizeColumn(column, width) {
   const layout = document.querySelector(".three-pane-layout");
@@ -483,3 +562,4 @@ elements.form.addEventListener("submit", async event => {
 });
 
 loadState();
+pollRecordingStatus();
