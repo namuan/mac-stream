@@ -12,7 +12,6 @@
   <header class="topbar">
     <a class="brand" href="/" aria-label="MacStream home"><span class="brand-mark">M</span><span>MacStream</span></a>
     <div class="toolbar">
-      <label class="search-wrap"><span class="search-icon" aria-hidden="true">⌕</span><input id="search" type="search" placeholder="Search channels" autocomplete="off" aria-label="Search channels"></label>
       <button id="connection-button" class="button secondary" type="button">Connection</button>
       <button id="refresh-button" class="button primary" type="button"><span aria-hidden="true">↻</span> Refresh</button>
     </div>
@@ -36,12 +35,14 @@
   <main class="three-pane-layout">
     <aside class="pane category-pane">
       <div class="pane-heading"><p class="eyebrow">LIBRARY</p><h1>Categories</h1></div>
+      <label class="search-wrap category-search-wrap"><span class="search-icon" aria-hidden="true">⌕</span><input id="category-search" type="search" placeholder="Search categories" autocomplete="off" aria-label="Search categories"></label>
       <nav id="categories" class="category-list" aria-label="Playlist categories"></nav>
     </aside>
     <div class="resize-handle" role="separator" aria-orientation="vertical" aria-label="Resize categories column" tabindex="0"></div>
 
     <section class="pane channels-pane">
       <div class="pane-heading"><p class="eyebrow">BROWSE</p><h1>Channels</h1><p id="result-count" class="result-count">Loading…</p></div>
+      <label class="search-wrap channel-search-wrap"><span class="search-icon" aria-hidden="true">⌕</span><input id="search" type="search" placeholder="Search channels" autocomplete="off" aria-label="Search channels"></label>
       <div id="grid" class="channel-list" aria-live="polite"></div>
       <div class="load-more-wrap"><button id="load-more" class="button secondary" type="button" hidden>Load more</button></div>
     </section>

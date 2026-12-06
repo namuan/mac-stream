@@ -1,5 +1,5 @@
 const pageSize = 100;
-const state = { category: "All", query: "", offset: 0, total: 0, categories: [], favorites: [], configured: false, loading: false, searchTimer: null, selectedId: null };
+const state = { category: "All", query: "", categoryQuery: "", offset: 0, total: 0, categories: [], favorites: [], configured: false, loading: false, searchTimer: null, selectedId: null };
 let mpegtsPlayer = null;
 const elements = {
   categories: document.querySelector("#categories"),
@@ -8,6 +8,7 @@ const elements = {
   count: document.querySelector("#result-count"),
   status: document.querySelector("#status"),
   search: document.querySelector("#search"),
+  categorySearch: document.querySelector("#category-search"),
   refresh: document.querySelector("#refresh-button"),
   more: document.querySelector("#load-more"),
   panel: document.querySelector("#connection-panel"),
@@ -72,8 +73,11 @@ function renderCategories() {
   const fragment = document.createDocumentFragment();
   const allCount = state.categories.reduce((sum, category) => sum + category.count, 0);
   fragment.append(makeCategoryButton("All", allCount));
+  const query = state.categoryQuery.trim().toLocaleLowerCase();
   for (const category of state.categories) {
-    fragment.append(makeCategoryButton(category.name, category.count));
+    if (!query || category.name.toLocaleLowerCase().includes(query)) {
+      fragment.append(makeCategoryButton(category.name, category.count));
+    }
   }
   elements.categories.replaceChildren(fragment);
 }
@@ -354,6 +358,11 @@ elements.search.addEventListener("input", () => {
   state.query = elements.search.value.trim();
   clearTimeout(state.searchTimer);
   state.searchTimer = setTimeout(() => loadPage(false), 250);
+});
+
+elements.categorySearch.addEventListener("input", () => {
+  state.categoryQuery = elements.categorySearch.value;
+  renderCategories();
 });
 
 elements.refresh.addEventListener("click", async () => {
