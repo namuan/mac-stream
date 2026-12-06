@@ -361,7 +361,7 @@ function playItem(item, trackRecent = true) {
         enableStashBuffer: true,
         stashInitialSize: 1024 * 1024,
         liveBufferLatencyChasing: true,
-        liveBufferLatencyMaxLatency: 6,
+        liveBufferLatencyMaxLatency: 5,
         liveBufferLatencyMinRemain: 2
       }
     );
