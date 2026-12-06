@@ -61,7 +61,6 @@ function makeCategoryButton(label, count) {
   button.append(name, total);
   button.addEventListener("click", () => {
     if (state.category === label) return;
-    closePlayer();
     state.category = label;
     renderCategories();
     reloadItems();
