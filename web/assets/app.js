@@ -1,5 +1,5 @@
 const pageSize = 100;
-const state = { category: "All", query: "", categoryQuery: "", sort: "playlist", offset: 0, total: 0, categories: [], favorites: [], recentlyPlayed: [], configured: false, loading: false, reloadPending: false, pendingFocusId: null, searchTimer: null, selectedId: null, selectedItem: null };
+const state = { category: "All", categoryParent: "", categoryRoot: "", expandedCategoryParents: new Set(), query: "", categoryQuery: "", sort: "playlist", offset: 0, total: 0, categories: [], favorites: [], recentlyPlayed: [], configured: false, loading: false, reloadPending: false, pendingFocusId: null, searchTimer: null, selectedId: null, selectedItem: null };
 let mpegtsPlayer = null;
 let recordingInfo = { status: "idle", channel: "", elapsed: 0, filePath: "", error: "" };
 let recordingPollTimer = null;
@@ -15,6 +15,8 @@ const elements = {
   status: document.querySelector("#status"),
   search: document.querySelector("#search"),
   categorySearch: document.querySelector("#category-search"),
+  categoryModeOnDemand: document.querySelector("#category-mode-on-demand"),
+  categoryModeLiveTv: document.querySelector("#category-mode-live-tv"),
   channelSort: document.querySelector("#channel-sort"),
   refresh: document.querySelector("#refresh-button"),
   more: document.querySelector("#load-more"),
@@ -56,11 +58,21 @@ function setConnectionPanel(open) {
   if (open) document.querySelector("#server-url").focus();
 }
 
-function makeCategoryButton(label, count) {
+function selectCategory(category, parent = "", root = "") {
+  if (parent) state.expandedCategoryParents.add(`prefix:${parent}`);
+  if (state.category === category && state.categoryParent === parent && state.categoryRoot === root) return;
+  state.category = category;
+  state.categoryParent = parent;
+  state.categoryRoot = root;
+  renderCategories();
+  reloadItems();
+}
+
+function makeCategoryButton(label, count, category, parent = "", className = "", expandParent = "", onSelect = null) {
   const button = document.createElement("button");
-  const active = state.category === label;
+  const active = parent ? state.categoryParent === parent : category === "All" ? !state.categoryParent && !state.categoryRoot && state.category === category : !state.categoryParent && state.category === category;
   button.type = "button";
-  button.className = `category-row${active ? " active" : ""}`;
+  button.className = `category-row${className ? ` ${className}` : ""}${active ? " active" : ""}`;
   button.setAttribute("aria-pressed", String(active));
   const name = document.createElement("span");
   name.className = "category-name";
@@ -70,25 +82,115 @@ function makeCategoryButton(label, count) {
   total.textContent = count.toLocaleString();
   button.append(name, total);
   button.addEventListener("click", () => {
-    if (state.category === label) return;
-    state.category = label;
-    renderCategories();
-    reloadItems();
+    if (onSelect) {
+      onSelect();
+      return;
+    }
+    if (expandParent) state.expandedCategoryParents.add(expandParent);
+    selectCategory(category, parent);
   });
   return button;
+}
+
+function categoryNodeMatches(node, query) {
+  return node.name.toLocaleLowerCase().includes(query) || (node.children || []).some(child => categoryNodeMatches(child, query));
+}
+
+function selectCategoryNode(node, ancestors) {
+  for (const key of ancestors) state.expandedCategoryParents.add(key);
+  if (node.children) state.expandedCategoryParents.add(node.key);
+  if (node.kind === "prefix") selectCategory("All", node.name, state.categoryRoot);
+  else selectCategory(node.category.name, "", state.categoryRoot);
+}
+
+function makeCategoryTreeNode(node, query, ancestors = [], includeAll = false) {
+  const matchesName = node.name.toLocaleLowerCase().includes(query);
+  if (query && !includeAll && !categoryNodeMatches(node, query)) return null;
+  if (!node.children) {
+    const leaf = document.createElement("div");
+    leaf.className = "category-tree-leaf";
+    leaf.append(makeCategoryButton(node.name, node.count, node.category.name, "", ancestors.length ? "category-child" : "", "", () => selectCategoryNode(node, ancestors)));
+    return leaf;
+  }
+  const root = document.createElement("div");
+  root.className = `category-tree-group category-tree-${node.kind}`;
+  const heading = document.createElement("div");
+  heading.className = "category-tree-heading";
+  const expanded = query ? true : state.expandedCategoryParents.has(node.key);
+  const disclosure = document.createElement("button");
+  disclosure.type = "button";
+  disclosure.className = "category-disclosure";
+  disclosure.textContent = expanded ? "▾" : "▸";
+  disclosure.setAttribute("aria-label", `${expanded ? "Collapse" : "Expand"} ${node.name}`);
+  disclosure.setAttribute("aria-expanded", String(expanded));
+  disclosure.disabled = Boolean(query);
+  disclosure.addEventListener("click", () => {
+    if (state.expandedCategoryParents.has(node.key)) state.expandedCategoryParents.delete(node.key);
+    else state.expandedCategoryParents.add(node.key);
+    renderCategories();
+  });
+  const selection = node.kind === "prefix"
+    ? makeCategoryButton(node.name, node.count, "All", node.name, "category-parent", "", () => selectCategoryNode(node, ancestors))
+    : makeCategoryButton(node.name, node.count, node.category.name, "", "category-child", "", () => selectCategoryNode(node, ancestors));
+  heading.append(disclosure, selection);
+  root.append(heading);
+  if (expanded && node.children) {
+    const children = document.createElement("div");
+    children.className = "category-tree-children";
+    const includeAllChildren = !query || includeAll || matchesName;
+    const visibleChildren = includeAllChildren ? node.children : node.children.filter(child => categoryNodeMatches(child, query));
+    for (const child of visibleChildren) {
+      const childNode = makeCategoryTreeNode(child, query, [...ancestors, node.key], includeAllChildren);
+      if (childNode) children.append(childNode);
+    }
+    root.append(children);
+  }
+  return root;
+}
+
+function categoryTree() {
+  const groups = new Map();
+  const onDemand = [];
+  for (const category of state.categories) {
+    if (category.count === 1 && /^▼{3}\s.+\s▼{3}$/.test(category.name)) continue;
+    const divider = category.name.indexOf("|");
+    if (divider < 0) {
+      onDemand.push({ key: `category:${category.name}`, kind: "leaf", name: category.name, count: category.count, category });
+      continue;
+    }
+    const parent = category.name.slice(0, divider).trim();
+    const label = category.name.slice(divider + 1).trim();
+    if (!parent || !label) {
+      onDemand.push({ key: `category:${category.name}`, kind: "leaf", name: category.name, count: category.count, category });
+      continue;
+    }
+    if (!groups.has(parent)) groups.set(parent, { key: `prefix:${parent}`, kind: "prefix", name: parent, count: 0, children: [] });
+    const group = groups.get(parent);
+    group.count += category.count;
+    group.children.push({ key: `category:${category.name}`, kind: "leaf", name: label, count: category.count, category });
+  }
+  const liveTvGroups = [...groups.values()].sort((left, right) => left.name.localeCompare(right.name, undefined, { sensitivity: "base" }));
+  for (const group of liveTvGroups) group.children.sort((left, right) => left.name.localeCompare(right.name, undefined, { sensitivity: "base" }));
+  onDemand.sort((left, right) => left.name.localeCompare(right.name, undefined, { sensitivity: "base" }));
+  if (state.categoryRoot === "on-demand") return onDemand;
+  if (state.categoryRoot === "live-tv") return liveTvGroups;
+  return [...onDemand, ...liveTvGroups].sort((left, right) => left.name.localeCompare(right.name, undefined, { sensitivity: "base" }));
 }
 
 function renderCategories() {
   const fragment = document.createDocumentFragment();
   const allCount = state.categories.reduce((sum, category) => sum + category.count, 0);
-  fragment.append(makeCategoryButton("All", allCount));
+  fragment.append(makeCategoryButton("All", allCount, "All"));
   const query = state.categoryQuery.trim().toLocaleLowerCase();
-  for (const category of state.categories) {
-    if (!query || category.name.toLocaleLowerCase().includes(query)) {
-      fragment.append(makeCategoryButton(category.name, category.count));
-    }
+  for (const node of categoryTree()) {
+    const treeNode = makeCategoryTreeNode(node, query);
+    if (treeNode) fragment.append(treeNode);
   }
   elements.categories.replaceChildren(fragment);
+  elements.categoryModeOnDemand.classList.toggle("active", state.categoryRoot === "on-demand");
+  elements.categoryModeOnDemand.setAttribute("aria-pressed", String(state.categoryRoot === "on-demand"));
+  elements.categoryModeLiveTv.classList.toggle("active", state.categoryRoot === "live-tv");
+  elements.categoryModeLiveTv.setAttribute("aria-pressed", String(state.categoryRoot === "live-tv"));
   elements.categories.querySelector(".active")?.scrollIntoView({ block: "nearest" });
 }
 
@@ -444,6 +546,8 @@ async function loadPage(append = false, focusId = null) {
       limit: String(pageSize),
       category: state.category,
       q: state.query,
+      categoryParent: state.categoryParent,
+      categoryRoot: state.categoryRoot,
       sort: state.sort,
       ...(focusId === null ? {} : { focusId: String(focusId) })
     });
@@ -528,6 +632,9 @@ elements.categorySearch.addEventListener("input", () => {
   renderCategories();
 });
 
+elements.categoryModeOnDemand.addEventListener("click", () => selectCategory("All", "", "on-demand"));
+elements.categoryModeLiveTv.addEventListener("click", () => selectCategory("All", "", "live-tv"));
+
 elements.channelSort.addEventListener("change", () => {
   state.sort = elements.channelSort.value;
   loadPage(false);
@@ -538,6 +645,9 @@ elements.recentChannel.addEventListener("change", () => {
   elements.recentChannel.value = "";
   if (!item) return;
   state.category = item.category;
+  state.categoryParent = "";
+  state.categoryRoot = item.category.includes("|") ? "live-tv" : /^▼{3}\s.+\s▼{3}$/.test(item.category) ? "" : "on-demand";
+  if (item.category.includes("|")) state.expandedCategoryParents.add(`prefix:${item.category.split("|", 1)[0].trim()}`);
   state.categoryQuery = "";
   state.query = "";
   elements.categorySearch.value = "";

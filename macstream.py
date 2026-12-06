@@ -51,6 +51,7 @@ ATTR_RE = re.compile(r'([\w-]+)="([^"]*)"')
 PAGE_SIZE_DEFAULT = 100
 PAGE_SIZE_MAX = 200
 MAX_RECENTLY_PLAYED = 500
+SECTION_CATEGORY_RE = re.compile(r"▼{3}\s.+\s▼{3}")
 
 
 class TransferMeter:
@@ -621,6 +622,10 @@ def refresh_playlist():
 def get_items():
     query = request.args.get("q", "").strip().casefold()
     category = request.args.get("category", "")
+    category_parent = request.args.get("categoryParent", "").strip()
+    category_root = request.args.get("categoryRoot", "")
+    if category_root not in {"", "on-demand", "live-tv"}:
+        return json_error("Invalid category root.", 400)
     sort = request.args.get("sort", "playlist")
     if sort not in {"playlist", "name-asc", "name-desc", "category", "favorites", "recently-played"}:
         return json_error("Invalid channel sort order.", 400)
@@ -634,8 +639,14 @@ def get_items():
         return json_error("Invalid pagination values.", 400)
     with state.lock:
         items = list(state.items)
-        if category and category != "All":
+        if category_parent:
+            items = [item for item in items if "|" in item["category"] and item["category"].split("|", 1)[0].strip() == category_parent]
+        elif category and category != "All":
             items = [item for item in items if item["category"] == category]
+        elif category_root == "live-tv":
+            items = [item for item in items if "|" in item["category"]]
+        elif category_root == "on-demand":
+            items = [item for item in items if "|" not in item["category"] and not SECTION_CATEGORY_RE.fullmatch(item["category"])]
         if query:
             items = [item for item in items if query in item["name"].casefold() or query in item["category"].casefold()]
         favorite_keys = set(state.config.get("favorites", []))
