@@ -1,0 +1,48 @@
+# MacStream
+
+MacStream is a local web app for browsing and playing streams from an Xtream-compatible M3U playlist. The Python app serves a browser UI on loopback; it is not a public or LAN server.
+
+## Requirements
+
+- macOS or Linux
+- [uv](https://docs.astral.sh/uv/)
+- A compatible playlist server and its URL, username, and password
+
+Flask and Requests are declared in the script's inline uv metadata and are installed by uv when the app runs. The browser player uses a locally bundled copy of [mpegts.js](https://github.com/xqq/mpegts.js); see `web/assets/MPEGTS-LICENSE.txt` and `web/assets/mpegts.js.LICENSE.txt` for its licenses.
+
+## Run
+
+```sh
+./macstream.py
+```
+
+On first launch, enter the server URL, username, and password in the app. MacStream saves them to `~/.macstream/config.json` and opens the UI at `http://127.0.0.1:8765/`.
+
+The desktop layout has three panes: categories, channels in the selected category, and playback. Search filters channels. Select a channel to play it; MPEG-TS streams use the bundled MSE player, while other formats use the browser's native video support.
+
+Useful options:
+
+```sh
+./macstream.py --refresh
+./macstream.py --reset
+./macstream.py --port 8766
+./macstream.py -v
+./macstream.py -vv
+```
+
+`--refresh` fetches a fresh playlist at startup. `--reset` removes saved connection details. `-v` and `-vv` enable info and debug logging.
+
+## Data and privacy
+
+- The server binds to `127.0.0.1` only.
+- Connection details are stored in `~/.macstream/config.json` with restrictive file permissions. They are stored as plaintext; protect access to your user account and machine.
+- The playlist is cached at `cache/playlist.m3u` inside the project directory. Playlist URLs may contain provider credentials. The cache and M3U files are ignored by Git; do not force-add or publish them.
+- Stream URLs are kept on the Python side and relayed to the browser through the local server.
+
+## Playback notes
+
+Playback support depends on the selected stream's container, codecs, and browser. MPEG-TS streams require browser Media Source Extensions. MP4/M4V are generally supported by current browsers; MKV, AVI, and other formats may not be. MacStream does not transcode media.
+
+## Development
+
+The UI is plain HTML, CSS, and JavaScript under `web/`. The Python server, playlist parser, and local API are in `macstream.py`. The sample UI concepts are under `mockups/`.

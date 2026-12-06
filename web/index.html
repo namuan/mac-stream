@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MacStream</title>
+  <link rel="stylesheet" href="/assets/app.css">
+  <script src="/assets/mpegts.min.js" defer></script>
+  <script src="/assets/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="MacStream home"><span class="brand-mark">M</span><span>MacStream</span></a>
+    <div class="toolbar">
+      <label class="search-wrap"><span class="search-icon" aria-hidden="true">⌕</span><input id="search" type="search" placeholder="Search channels" autocomplete="off" aria-label="Search channels"></label>
+      <button id="connection-button" class="button secondary" type="button">Connection</button>
+      <button id="refresh-button" class="button primary" type="button"><span aria-hidden="true">↻</span> Refresh</button>
+    </div>
+  </header>
+
+  <section id="connection-panel" class="connection-panel" hidden>
+    <div class="panel-heading">
+      <div><p class="eyebrow">PLAYLIST SOURCE</p><h1>Connect to Xtream</h1><p class="muted">Your connection details are saved locally in <code>~/.macstream/</code>.</p></div>
+      <button id="close-connection" class="icon-button" type="button" aria-label="Close connection form">×</button>
+    </div>
+    <form id="connection-form" autocomplete="off">
+      <label>Server URL<input id="server-url" name="url" type="url" placeholder="http://server:8080" required></label>
+      <label>Username<input id="username" name="username" type="text" required></label>
+      <label>Password<input id="password" name="password" type="text" required></label>
+      <div class="form-footer"><span id="connection-hint" class="muted">Enter all three details to save this connection.</span><button class="button primary" type="submit">Save and load playlist</button></div>
+    </form>
+  </section>
+
+  <div id="status" class="status" role="status" aria-live="polite" hidden></div>
+  <main class="three-pane-layout">
+    <aside class="pane category-pane">
+      <div class="pane-heading"><p class="eyebrow">LIBRARY</p><h1>Categories</h1></div>
+      <nav id="categories" class="category-list" aria-label="Playlist categories"></nav>
+    </aside>
+
+    <section class="pane channels-pane">
+      <div class="pane-heading"><p class="eyebrow">BROWSE</p><h1>Channels</h1><p id="result-count" class="result-count">Loading…</p></div>
+      <div id="grid" class="channel-list" aria-live="polite"></div>
+      <div class="load-more-wrap"><button id="load-more" class="button secondary" type="button" hidden>Load more</button></div>
+    </section>
+
+    <section id="player-panel" class="pane player-pane">
+      <div class="player-heading">
+        <div><p class="eyebrow">NOW PLAYING</p><h1 id="player-title">Select a channel</h1><p id="player-category" class="muted">Choose a channel from the middle pane.</p></div>
+        <button id="close-player" class="icon-button" type="button" aria-label="Stop playback" hidden>×</button>
+      </div>
+      <div id="player-empty" class="player-empty"><div class="play-mark">▶</div><p>Playback will appear here</p></div>
+      <video id="video-player" controls playsinline preload="metadata" hidden></video>
+      <p id="player-message" class="player-message" role="status" aria-live="polite"></p>
+    </section>
+  </main>
+</body>
+</html>
