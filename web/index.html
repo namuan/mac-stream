@@ -42,7 +42,11 @@
 
     <section class="pane channels-pane">
       <div class="pane-heading"><p class="eyebrow">BROWSE</p><h1>Channels</h1><p id="result-count" class="result-count">Loading…</p></div>
-      <label class="search-wrap channel-search-wrap"><span class="search-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><circle cx="10.8" cy="10.8" r="6.5"/><path d="m15.6 15.6 4.2 4.2"/></svg></span><input id="search" type="search" placeholder="Search channels" autocomplete="off" aria-label="Search channels"></label>
+      <div class="channel-tools">
+        <label class="search-wrap channel-search-wrap"><span class="search-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><circle cx="10.8" cy="10.8" r="6.5"/><path d="m15.6 15.6 4.2 4.2"/></svg></span><input id="search" type="search" placeholder="Search channels" autocomplete="off" aria-label="Search channels"></label>
+        <label class="channel-recent-wrap"><span class="sr-only">Recently played channels</span><select id="recent-channel" aria-label="Select a recently played channel"></select></label>
+        <label class="channel-sort-wrap"><span class="sr-only">Sort channels</span><select id="channel-sort" aria-label="Sort channels"><option value="playlist">Playlist order</option><option value="name-asc">Name (A–Z)</option><option value="name-desc">Name (Z–A)</option><option value="category">Category, then name</option><option value="favorites">Favorites first</option><option value="recently-played">Recently played</option></select></label>
+      </div>
       <div id="grid" class="channel-list" aria-live="polite"></div>
       <div class="load-more-wrap"><button id="load-more" class="button secondary" type="button" hidden>Load more</button></div>
     </section>

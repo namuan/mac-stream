@@ -1,18 +1,21 @@
 const pageSize = 100;
-const state = { category: "All", query: "", categoryQuery: "", offset: 0, total: 0, categories: [], favorites: [], configured: false, loading: false, searchTimer: null, selectedId: null, selectedItem: null };
+const state = { category: "All", query: "", categoryQuery: "", sort: "playlist", offset: 0, total: 0, categories: [], favorites: [], recentlyPlayed: [], configured: false, loading: false, reloadPending: false, pendingFocusId: null, searchTimer: null, selectedId: null, selectedItem: null };
 let mpegtsPlayer = null;
 let recordingInfo = { status: "idle", channel: "", elapsed: 0, filePath: "", error: "" };
 let recordingPollTimer = null;
+let recentPlayQueue = Promise.resolve();
 let lastPlaybackDiagnosticAt = 0;
 let lastPlaybackStats = {};
 const elements = {
   categories: document.querySelector("#categories"),
   grid: document.querySelector("#grid"),
   favorites: document.querySelector("#favorites"),
+  recentChannel: document.querySelector("#recent-channel"),
   count: document.querySelector("#result-count"),
   status: document.querySelector("#status"),
   search: document.querySelector("#search"),
   categorySearch: document.querySelector("#category-search"),
+  channelSort: document.querySelector("#channel-sort"),
   refresh: document.querySelector("#refresh-button"),
   more: document.querySelector("#load-more"),
   panel: document.querySelector("#connection-panel"),
@@ -86,6 +89,7 @@ function renderCategories() {
     }
   }
   elements.categories.replaceChildren(fragment);
+  elements.categories.querySelector(".active")?.scrollIntoView({ block: "nearest" });
 }
 
 function safeLogoUrl(value) {
@@ -142,6 +146,23 @@ function makeChannelButton(item) {
   return row;
 }
 
+function renderRecentlyPlayed() {
+  state.recentlyPlayed = Array.isArray(state.recentlyPlayed) ? state.recentlyPlayed : [];
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = state.recentlyPlayed.length ? "Select a recent channel…" : "No recently played channels";
+  placeholder.disabled = state.recentlyPlayed.length === 0;
+  const options = [placeholder];
+  for (const item of state.recentlyPlayed) {
+    const option = document.createElement("option");
+    option.value = item.favoriteKey;
+    option.textContent = `${item.name || "Unnamed channel"} · ${item.category || "Uncategorized"}`;
+    options.push(option);
+  }
+  elements.recentChannel.replaceChildren(...options);
+  elements.recentChannel.value = "";
+}
+
 function renderFavorites() {
   const fragment = document.createDocumentFragment();
   const heading = document.createElement("span");
@@ -191,6 +212,7 @@ async function toggleFavorite(item, button) {
     if (favorite && existing < 0) state.favorites.push({ ...item });
     if (!favorite && existing >= 0) state.favorites.splice(existing, 1);
     renderFavorites();
+    if (state.sort === "favorites") loadPage(false);
   } catch (error) {
     showStatus(error.message, true);
   } finally {
@@ -294,13 +316,23 @@ for (const event of ["waiting", "stalled", "playing"]) {
   elements.player.addEventListener(event, () => reportPlaybackDiagnostics(lastPlaybackStats, event));
 }
 
-function playItem(item) {
+function trackRecentlyPlayed(item) {
+  if (!item.favoriteKey) return;
+  recentPlayQueue = recentPlayQueue.then(() => api(`/api/recently-played/${item.favoriteKey}`, { method: "POST", body: "{}" })).then(() => {
+    state.recentlyPlayed = [item, ...state.recentlyPlayed.filter(entry => entry.favoriteKey !== item.favoriteKey)].slice(0, 500);
+    renderRecentlyPlayed();
+    if (state.sort === "recently-played") loadPage(false);
+  }).catch(error => showStatus(error.message, true));
+}
+
+function playItem(item, trackRecent = true) {
   if (!Number.isInteger(item.id)) {
     showStatus("This playlist entry does not have a stream URL.", true);
     return;
   }
   state.selectedId = item.id;
   state.selectedItem = item;
+  if (trackRecent) trackRecentlyPlayed(item);
   lastPlaybackDiagnosticAt = 0;
   lastPlaybackStats = {};
   renderRecordingStatus(recordingInfo);
@@ -391,8 +423,14 @@ function updateCount() {
   elements.count.textContent = `${state.total.toLocaleString()}${shown ? ` · ${shown.toLocaleString()} loaded` : ""}`;
 }
 
-async function loadPage(append = false) {
-  if (state.loading) return;
+async function loadPage(append = false, focusId = null) {
+  if (state.loading) {
+    if (!append) {
+      state.reloadPending = true;
+      if (focusId !== null) state.pendingFocusId = focusId;
+    }
+    return;
+  }
   state.loading = true;
   elements.more.disabled = true;
   if (!append) {
@@ -405,7 +443,9 @@ async function loadPage(append = false) {
       offset: String(state.offset),
       limit: String(pageSize),
       category: state.category,
-      q: state.query
+      q: state.query,
+      sort: state.sort,
+      ...(focusId === null ? {} : { focusId: String(focusId) })
     });
     const result = await api(`/api/items?${params}`);
     state.total = result.total;
@@ -423,6 +463,12 @@ async function loadPage(append = false) {
   } finally {
     state.loading = false;
     elements.more.disabled = false;
+    if (state.reloadPending) {
+      state.reloadPending = false;
+      const focusId = state.pendingFocusId;
+      state.pendingFocusId = null;
+      loadPage(false, focusId);
+    }
   }
 }
 
@@ -437,8 +483,10 @@ async function loadState() {
     state.configured = result.configured;
     state.categories = result.categories;
     state.favorites = result.favorites;
+    state.recentlyPlayed = Array.isArray(result.recentlyPlayed) ? result.recentlyPlayed : [];
     renderCategories();
     renderFavorites();
+    renderRecentlyPlayed();
     if (!state.configured) {
       setConnectionPanel(true);
       elements.connectionHint.textContent = "Enter all three details to save this connection.";
@@ -451,8 +499,10 @@ async function loadState() {
           const updated = await api("/api/state");
           state.categories = updated.categories;
           state.favorites = updated.favorites;
+          state.recentlyPlayed = Array.isArray(updated.recentlyPlayed) ? updated.recentlyPlayed : [];
           renderCategories();
           renderFavorites();
+          renderRecentlyPlayed();
           result.error = updated.error;
           result.hasCache = updated.hasCache;
         } catch (error) {
@@ -478,6 +528,25 @@ elements.categorySearch.addEventListener("input", () => {
   renderCategories();
 });
 
+elements.channelSort.addEventListener("change", () => {
+  state.sort = elements.channelSort.value;
+  loadPage(false);
+});
+
+elements.recentChannel.addEventListener("change", () => {
+  const item = state.recentlyPlayed.find(entry => entry.favoriteKey === elements.recentChannel.value);
+  elements.recentChannel.value = "";
+  if (!item) return;
+  state.category = item.category;
+  state.categoryQuery = "";
+  state.query = "";
+  elements.categorySearch.value = "";
+  elements.search.value = "";
+  renderCategories();
+  loadPage(false, item.id);
+  playItem(item, false);
+});
+
 elements.refresh.addEventListener("click", async () => {
   if (!state.configured) {
     setConnectionPanel(true);
@@ -492,8 +561,10 @@ elements.refresh.addEventListener("click", async () => {
     const current = await api("/api/state");
     state.categories = current.categories;
     state.favorites = current.favorites;
+    state.recentlyPlayed = Array.isArray(current.recentlyPlayed) ? current.recentlyPlayed : [];
     renderCategories();
     renderFavorites();
+    renderRecentlyPlayed();
     await loadPage(false);
     showStatus(`Playlist refreshed · ${result.total.toLocaleString()} channels`);
   } catch (error) {
@@ -585,8 +656,10 @@ elements.form.addEventListener("submit", async event => {
     const current = await api("/api/state");
     state.categories = current.categories;
     state.favorites = current.favorites;
+    state.recentlyPlayed = Array.isArray(current.recentlyPlayed) ? current.recentlyPlayed : [];
     renderCategories();
     renderFavorites();
+    renderRecentlyPlayed();
     await loadPage(false);
     showStatus(`Playlist loaded · ${result.total.toLocaleString()} channels`);
     elements.form.reset();

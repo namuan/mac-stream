@@ -50,6 +50,7 @@ CONFIG_KEYS = ("url", "username", "password")
 ATTR_RE = re.compile(r'([\w-]+)="([^"]*)"')
 PAGE_SIZE_DEFAULT = 100
 PAGE_SIZE_MAX = 200
+MAX_RECENTLY_PLAYED = 500
 
 
 class TransferMeter:
@@ -127,6 +128,8 @@ def load_config():
     config = {key: str(data.get(key) or "") for key in CONFIG_KEYS}
     favorites = data.get("favorites", [])
     config["favorites"] = list(dict.fromkeys(value for value in favorites if isinstance(value, str))) if isinstance(favorites, list) else []
+    recently_played = data.get("recently_played", [])
+    config["recently_played"] = list(dict.fromkeys(value for value in recently_played if isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value)))[:MAX_RECENTLY_PLAYED] if isinstance(recently_played, list) else []
     return config
 
 
@@ -141,7 +144,7 @@ def save_config(config):
         CONFIG_FILE.chmod(0o600)
     finally:
         Path(temp_name).unlink(missing_ok=True)
-    logging.info("saved credentials to %s", CONFIG_FILE)
+    logging.info("saved app config to %s", CONFIG_FILE)
 
 
 def build_playlist_url(config):
@@ -413,20 +416,28 @@ def assets(filename):
 def get_state():
     with state.lock:
         favorite_keys = set(state.config.get("favorites", []))
-        favorites = [
-            {
-                **{key: item[key] for key in ("id", "name", "category", "logo", "streamType")},
-                "favoriteKey": hashlib.sha256(item["url"].encode("utf-8")).hexdigest(),
+        recently_played_keys = state.config.get("recently_played", [])
+        recent_key_set = set(recently_played_keys)
+        favorites = []
+        recent_items = {}
+        for item in state.items:
+            key = hashlib.sha256(item["url"].encode("utf-8")).hexdigest()
+            public_item = {
+                **{field: item[field] for field in ("id", "name", "category", "logo", "streamType")},
+                "favoriteKey": key,
             }
-            for item in state.items
-            if hashlib.sha256(item["url"].encode("utf-8")).hexdigest() in favorite_keys
-        ]
+            if key in favorite_keys:
+                favorites.append(public_item)
+            if key in recent_key_set:
+                recent_items[key] = public_item
+        recently_played = [recent_items[key] for key in recently_played_keys if key in recent_items]
         return jsonify({
             "configured": all(state.config.get(key) for key in CONFIG_KEYS),
             "hasCache": state.cache_loaded,
             "total": len(state.items),
             "categories": state.categories(),
             "favorites": favorites,
+            "recentlyPlayed": recently_played,
             "error": state.last_error,
         })
 
@@ -443,6 +454,7 @@ def put_credentials():
         return json_error("Server URL must start with http:// or https://.", 400)
     with state.lock:
         config["favorites"] = state.config.get("favorites", [])
+        config["recently_played"] = state.config.get("recently_played", [])
         save_config(config)
         state.config = config
     logging.info("credentials updated")
@@ -468,6 +480,19 @@ def put_favorite(favorite_key):
         state.config["favorites"] = sorted(favorites)
         save_config(state.config)
     return jsonify({"saved": True, "favorite": data["favorite"]})
+
+
+@app.post("/api/recently-played/<favorite_key>")
+def add_recently_played(favorite_key):
+    if not re.fullmatch(r"[a-f0-9]{64}", favorite_key):
+        return json_error("Invalid channel.", 400)
+    with state.lock:
+        if not any(hashlib.sha256(item["url"].encode("utf-8")).hexdigest() == favorite_key for item in state.items):
+            return json_error("Channel not found.", 404)
+        recently_played = state.config.get("recently_played", [])
+        state.config["recently_played"] = [favorite_key, *(key for key in recently_played if key != favorite_key)][:MAX_RECENTLY_PLAYED]
+        save_config(state.config)
+    return jsonify({"saved": True})
 
 
 @app.get("/api/recording")
@@ -596,20 +621,40 @@ def refresh_playlist():
 def get_items():
     query = request.args.get("q", "").strip().casefold()
     category = request.args.get("category", "")
+    sort = request.args.get("sort", "playlist")
+    if sort not in {"playlist", "name-asc", "name-desc", "category", "favorites", "recently-played"}:
+        return json_error("Invalid channel sort order.", 400)
     try:
         offset = max(0, int(request.args.get("offset", "0")))
         limit = min(PAGE_SIZE_MAX, max(1, int(request.args.get("limit", str(PAGE_SIZE_DEFAULT)))))
+        focus_id = int(request.args["focusId"]) if "focusId" in request.args else None
+        if focus_id is not None and focus_id < 0:
+            raise ValueError
     except ValueError:
         return json_error("Invalid pagination values.", 400)
     with state.lock:
-        items = state.items
+        items = list(state.items)
         if category and category != "All":
             items = [item for item in items if item["category"] == category]
         if query:
             items = [item for item in items if query in item["name"].casefold() or query in item["category"].casefold()]
+        favorite_keys = set(state.config.get("favorites", []))
+        recently_played = state.config.get("recently_played", [])
+        if sort == "name-asc":
+            items.sort(key=lambda item: item["name"].casefold())
+        elif sort == "name-desc":
+            items.sort(key=lambda item: item["name"].casefold(), reverse=True)
+        elif sort == "category":
+            items.sort(key=lambda item: (item["category"].casefold(), item["name"].casefold()))
+        elif sort == "favorites":
+            items.sort(key=lambda item: hashlib.sha256(item["url"].encode("utf-8")).hexdigest() not in favorite_keys)
+        elif sort == "recently-played":
+            recent_order = {key: index for index, key in enumerate(recently_played)}
+            items.sort(key=lambda item: (recent_order.get(hashlib.sha256(item["url"].encode("utf-8")).hexdigest(), len(recent_order)),))
+        if focus_id is not None:
+            items.sort(key=lambda item: item["id"] != focus_id)
         total = len(items)
         page = items[offset : offset + limit]
-        favorite_keys = set(state.config.get("favorites", []))
         public_page = [
             {
                 **{key: item[key] for key in ("id", "name", "category", "logo", "streamType")},
