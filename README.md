@@ -6,6 +6,7 @@ MacStream is a local web app for browsing and playing streams from an Xtream-com
 
 - macOS or Linux
 - [uv](https://docs.astral.sh/uv/)
+- [FFmpeg](https://ffmpeg.org/) available on `PATH`
 - A compatible playlist server and its URL, username, and password
 
 Flask and Requests are declared in the script's inline uv metadata and are installed by uv when the app runs. The browser player uses a locally bundled copy of [mpegts.js](https://github.com/xqq/mpegts.js); see `web/assets/MPEGTS-LICENSE.txt` and `web/assets/mpegts.js.LICENSE.txt` for its licenses.
@@ -41,7 +42,7 @@ Useful options:
 
 ## Playback notes
 
-Playback support depends on the selected stream's container, codecs, and browser. MPEG-TS streams require browser Media Source Extensions. MP4/M4V are generally supported by current browsers; MKV, AVI, and other formats may not be. MacStream does not transcode media.
+Playback support depends on the selected stream's container, codecs, and browser. MPEG-TS streams are relayed through FFmpeg, which converts audio to AAC and copies video without re-encoding it. Unsupported video codecs may still fail to play. MP4/M4V are generally supported by current browsers; MKV, AVI, and other formats may not be.
 
 ## Development
 

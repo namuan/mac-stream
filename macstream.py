@@ -18,6 +18,8 @@ Usage:
 import json
 import logging
 import re
+import shutil
+import subprocess
 import tempfile
 import threading
 import webbrowser
@@ -244,6 +246,17 @@ def request_has_local_origin():
 
 
 @app.before_request
+def log_client_request():
+    logging.debug("client request: %s %s", request.method, request.path)
+
+
+@app.after_request
+def log_client_response(response):
+    logging.debug("client response: %s %s %s", request.method, request.path, response.status_code)
+    return response
+
+
+@app.before_request
 def restrict_local_access():
     if not request_is_local():
         return json_error("Local access only.", 403)
@@ -346,15 +359,73 @@ def proxy_stream(item_id):
         if item_id < 0 or item_id >= len(state.items):
             return json_error("Stream not found.", 404)
         stream_url = state.items[item_id]["url"]
+        stream_type = state.items[item_id]["streamType"]
     headers = {"Accept-Encoding": "identity"}
-    if request.headers.get("Range"):
+    if stream_type != "mpegts" and request.headers.get("Range"):
         headers["Range"] = request.headers["Range"]
     try:
         upstream = requests.get(stream_url, headers=headers, stream=True, timeout=(10, 60))
+        upstream.raise_for_status()
     except requests.RequestException as exc:
         logging.error("stream request failed (%s)", type(exc).__name__)
         return json_error("Could not connect to this stream.", 502)
     response_headers = {}
+    if stream_type == "mpegts":
+        if not shutil.which("ffmpeg"):
+            upstream.close()
+            return json_error("FFmpeg is required to play MPEG-TS streams. Install FFmpeg and restart MacStream.", 503)
+        try:
+            transcoder = subprocess.Popen(
+                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", "pipe:0", "-map", "0:v?", "-map", "0:a?", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ac", "2", "-f", "mpegts", "pipe:1"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                bufsize=0,
+            )
+        except OSError:
+            upstream.close()
+            logging.exception("could not start FFmpeg")
+            return json_error("Could not start FFmpeg to convert this stream.", 503)
+        response_headers["Content-Type"] = "video/mp2t"
+        logging.debug("started FFmpeg audio conversion for stream %d", item_id)
+
+        def feed_transcoder():
+            try:
+                for chunk in upstream.iter_content(chunk_size=64 * 1024):
+                    if chunk:
+                        transcoder.stdin.write(chunk)
+            except (OSError, requests.RequestException) as exc:
+                logging.debug("transcoder input ended (%s)", type(exc).__name__)
+            finally:
+                try:
+                    transcoder.stdin.close()
+                except OSError:
+                    pass
+                upstream.close()
+
+        threading.Thread(target=feed_transcoder, daemon=True).start()
+
+        def relay_transcoded():
+            try:
+                while True:
+                    chunk = transcoder.stdout.read(64 * 1024)
+                    if not chunk:
+                        break
+                    yield chunk
+            finally:
+                upstream.close()
+                if transcoder.poll() is None:
+                    transcoder.terminate()
+                try:
+                    transcoder.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    transcoder.kill()
+                    transcoder.wait()
+                transcoder.stdout.close()
+                logging.debug("stopped FFmpeg audio conversion for stream %d", item_id)
+
+        return Response(stream_with_context(relay_transcoded()), headers=response_headers, direct_passthrough=True)
+
     for header in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "Cache-Control", "Last-Modified", "ETag"):
         value = upstream.headers.get(header)
         if value:
