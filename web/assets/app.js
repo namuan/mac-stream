@@ -4,6 +4,8 @@ let mpegtsPlayer = null;
 let recordingInfo = { status: "idle", channel: "", elapsed: 0, filePath: "", error: "" };
 let recordingPollTimer = null;
 let recentPlayQueue = Promise.resolve();
+let randomPlayback = { active: false, triedIds: new Set(), currentId: null, timer: null, requesting: false };
+let randomPlaybackGeneration = 0;
 let lastPlaybackDiagnosticAt = 0;
 let lastPlaybackStats = {};
 const elements = {
@@ -431,7 +433,56 @@ for (const event of ["waiting", "stalled", "playing"]) {
   elements.player.addEventListener(event, () => reportPlaybackDiagnostics(lastPlaybackStats, event));
 }
 
-async function openChannel(item, trackRecent = true) {
+elements.player.addEventListener("playing", () => {
+  if (randomPlayback.active && randomPlayback.currentId === state.selectedId) {
+    finishRandomPlayback();
+    showStatus("");
+  }
+});
+
+function finishRandomPlayback() {
+  randomPlaybackGeneration += 1;
+  clearTimeout(randomPlayback.timer);
+  randomPlayback = { active: false, triedIds: new Set(), currentId: null, timer: null, requesting: false };
+  elements.randomChannel.disabled = ["starting", "recording", "stopping"].includes(recordingInfo.status);
+}
+
+function retryRandomChannel(generation = randomPlaybackGeneration) {
+  if (generation !== randomPlaybackGeneration || !randomPlayback.active || randomPlayback.requesting || randomPlayback.currentId !== state.selectedId) return;
+  randomPlayback.currentId = null;
+  clearTimeout(randomPlayback.timer);
+  elements.playerMessage.textContent = `${state.selectedItem?.name || "Channel"} is unavailable. Trying another random channel…`;
+  showStatus(elements.playerMessage.textContent);
+  void tryRandomChannel(generation);
+}
+
+async function tryRandomChannel(generation = randomPlaybackGeneration) {
+  if (generation !== randomPlaybackGeneration || !randomPlayback.active || randomPlayback.requesting) return;
+  randomPlayback.requesting = true;
+  try {
+    const item = await api("/api/random-channel", {
+      method: "POST",
+      body: JSON.stringify({ excludeIds: [...randomPlayback.triedIds] })
+    });
+    randomPlayback.requesting = false;
+    if (generation !== randomPlaybackGeneration || !randomPlayback.active) return;
+    randomPlayback.triedIds.add(item.id);
+    randomPlayback.currentId = item.id;
+    await openChannel(item, true, true, generation);
+    if (generation !== randomPlaybackGeneration || !randomPlayback.active || randomPlayback.currentId !== item.id) return;
+    randomPlayback.timer = setTimeout(() => retryRandomChannel(generation), 20000);
+  } catch (error) {
+    if (generation !== randomPlaybackGeneration || !randomPlayback.active) return;
+    const attempted = randomPlayback.triedIds.size;
+    const exhausted = error.message === "No untried channels remain.";
+    finishRandomPlayback();
+    showStatus(exhausted ? `No available channels after trying ${attempted} channels.` : error.message, true);
+  } finally {
+    if (generation === randomPlaybackGeneration) randomPlayback.requesting = false;
+  }
+}
+
+async function openChannel(item, trackRecent = true, randomAttempt = false, randomGeneration = null) {
   if (["starting", "recording", "stopping"].includes(recordingInfo.status)) {
     showStatus("Stop the recording before changing playback.", true);
     return;
@@ -451,7 +502,8 @@ async function openChannel(item, trackRecent = true) {
   elements.channelsPane.scrollTop = 0;
   renderCategories();
   await loadPage(false, item.id);
-  playItem(item, trackRecent);
+  if (randomAttempt && randomGeneration !== randomPlaybackGeneration) return;
+  playItem(item, trackRecent, randomAttempt);
 }
 
 function trackRecentlyPlayed(item) {
@@ -463,7 +515,7 @@ function trackRecentlyPlayed(item) {
   }).catch(error => showStatus(error.message, true));
 }
 
-function playItem(item, trackRecent = true) {
+function playItem(item, trackRecent = true, randomAttempt = false) {
   if (["starting", "recording", "stopping"].includes(recordingInfo.status)) {
     showStatus("Stop the recording before changing playback.", true);
     return;
@@ -472,6 +524,7 @@ function playItem(item, trackRecent = true) {
     showStatus("This playlist entry does not have a stream URL.", true);
     return;
   }
+  if (!randomAttempt) finishRandomPlayback();
   state.selectedId = item.id;
   state.selectedItem = item;
   if (trackRecent) trackRecentlyPlayed(item);
@@ -508,8 +561,10 @@ function playItem(item, trackRecent = true) {
       }
     );
     mpegtsPlayer.on(window.mpegts.Events.ERROR, () => {
+      if (state.selectedId !== item.id) return;
       elements.playerMessage.textContent = "The stream could not be decoded. It may be unavailable or use an unsupported video codec.";
       reportPlaybackDiagnostics(lastPlaybackStats, "error");
+      retryRandomChannel();
     });
     mpegtsPlayer.on(window.mpegts.Events.STATISTICS_INFO, stats => {
       lastPlaybackStats = stats;
@@ -549,6 +604,7 @@ function closePlayer() {
     showStatus("Stop the recording before closing playback.", true);
     return;
   }
+  finishRandomPlayback();
   stopPlayer();
   elements.playerMessage.textContent = "";
   elements.playerTitle.textContent = "Select a channel";
@@ -718,16 +774,13 @@ elements.refresh.addEventListener("click", async () => {
   }
 });
 
-elements.randomChannel.addEventListener("click", async () => {
+elements.randomChannel.addEventListener("click", () => {
+  if (["starting", "recording", "stopping"].includes(recordingInfo.status)) return;
+  finishRandomPlayback();
+  randomPlayback.active = true;
   elements.randomChannel.disabled = true;
-  try {
-    const item = await api("/api/random-channel");
-    await openChannel(item);
-  } catch (error) {
-    showStatus(error.message, true);
-  } finally {
-    elements.randomChannel.disabled = ["starting", "recording", "stopping"].includes(recordingInfo.status);
-  }
+  showStatus("Looking for an available channel…");
+  void tryRandomChannel(randomPlaybackGeneration);
 });
 
 elements.connection.addEventListener("click", () => {
@@ -792,6 +845,7 @@ for (const [index, handle] of [...document.querySelectorAll(".resize-handle")].e
 elements.player.addEventListener("error", () => {
   if (elements.player.hidden) return;
   elements.playerMessage.textContent = "This browser could not play the selected stream or its video codec. Try another channel or a browser with support for this format.";
+  retryRandomChannel();
 });
 elements.form.addEventListener("submit", async event => {
   event.preventDefault();

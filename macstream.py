@@ -580,12 +580,20 @@ def get_state():
         })
 
 
-@app.get("/api/random-channel")
+@app.post("/api/random-channel")
 def get_random_channel():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not isinstance(data.get("excludeIds", []), list):
+        return json_error("Expected a list of channel IDs to exclude.", 400)
+    excluded_ids = data.get("excludeIds", [])
+    if any(not isinstance(item_id, int) or isinstance(item_id, bool) for item_id in excluded_ids):
+        return json_error("Excluded channel IDs must be integers.", 400)
+    excluded_ids = set(excluded_ids)
     with state.lock:
-        if not state.items:
-            return json_error("No channels are available.", 404)
-        item = random.choice(state.items)
+        available_items = [item for item in state.items if item["id"] not in excluded_ids]
+        if not available_items:
+            return json_error("No untried channels remain.", 404)
+        item = random.choice(available_items)
         favorite_key = hashlib.sha256(item["url"].encode("utf-8")).hexdigest()
         return jsonify({
             **{field: item[field] for field in ("id", "name", "category", "logo", "streamType")},
