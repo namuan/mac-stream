@@ -72,8 +72,16 @@ function setConnectionPanel(open) {
 }
 
 function selectCategory(category, parent = "", root = "") {
+  const categoryChanged = state.category !== category || state.categoryParent !== parent || state.categoryRoot !== root;
+  const searchChanged = Boolean(state.query);
+  state.query = "";
+  elements.search.value = "";
+  clearTimeout(state.searchTimer);
   if (parent) state.expandedCategoryParents.add(`prefix:${parent}`);
-  if (state.category === category && state.categoryParent === parent && state.categoryRoot === root) return;
+  if (!categoryChanged) {
+    if (searchChanged) reloadItems();
+    return;
+  }
   state.category = category;
   state.categoryParent = parent;
   state.categoryRoot = root;
