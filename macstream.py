@@ -52,7 +52,9 @@ PAGE_SIZE_DEFAULT = 100
 PAGE_SIZE_MAX = 200
 MAX_RECENTLY_PLAYED = 500
 RECORDING_QUEUE_CHUNKS = 128
+UPSTREAM_QUEUE_TIMEOUT = 60
 SECTION_CATEGORY_RE = re.compile(r"▼{3}\s.+\s▼{3}")
+TITLE_YEAR_RE = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
 
 
 class RecordingFeed:
@@ -98,6 +100,35 @@ class RecordingFeed:
             return self.error
 
 
+class UpstreamRequestQueue:
+    def __init__(self):
+        self.condition = threading.Condition()
+        self.waiters = deque()
+        self.owner = None
+
+    def acquire(self, timeout):
+        ticket = object()
+        deadline = time.monotonic() + timeout
+        with self.condition:
+            self.waiters.append(ticket)
+            while self.owner is not None or self.waiters[0] is not ticket:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self.waiters.remove(ticket)
+                    self.condition.notify_all()
+                    return None
+                self.condition.wait(remaining)
+            self.waiters.popleft()
+            self.owner = ticket
+            return ticket
+
+    def release(self, ticket):
+        with self.condition:
+            if self.owner is ticket:
+                self.owner = None
+                self.condition.notify_all()
+
+
 class StreamTap:
     def __init__(self, item_id):
         self.item_id = item_id
@@ -105,6 +136,7 @@ class StreamTap:
         self.active = True
         self.ready = False
         self.recording_feed = None
+        self.upstream_lease = None
 
     def mark_ready(self):
         with self.lock:
@@ -375,6 +407,7 @@ class PlaylistState:
 state = PlaylistState()
 app = Flask(__name__)
 recording_lock = threading.RLock()
+upstream_request_queue = UpstreamRequestQueue()
 stream_taps_lock = threading.RLock()
 stream_taps_changed = threading.Condition(stream_taps_lock)
 active_streams = {}
@@ -435,6 +468,7 @@ def release_stream_tap(tap):
         if active_streams.get(tap.item_id) is tap:
             active_streams.pop(tap.item_id, None)
         stream_taps_changed.notify_all()
+    upstream_request_queue.release(tap.upstream_lease)
 
 
 def run_recording(tap, feed, process, temp_path, output_path):
@@ -786,6 +820,17 @@ def refresh_playlist():
         state.refresh_lock.release()
 
 
+def title_year(title):
+    years = TITLE_YEAR_RE.findall(title)
+    return int(years[-1]) if years else None
+
+
+def title_year_sort_key(item, descending):
+    year = title_year(item["name"])
+    year_order = -year if descending and year is not None else year or 0
+    return year is None, year_order, item["name"].casefold()
+
+
 @app.get("/api/items")
 def get_items():
     query = request.args.get("q", "").strip().casefold()
@@ -795,8 +840,15 @@ def get_items():
     if category_root not in {"", "on-demand", "live-tv"}:
         return json_error("Invalid category root.", 400)
     sort = request.args.get("sort", "playlist")
-    if sort not in {"playlist", "name-asc", "name-desc", "category", "favorites", "recently-played"}:
+    if sort not in {"playlist", "name-asc", "name-desc", "category", "favorites", "recently-played", "year-asc", "year-desc"}:
         return json_error("Invalid channel sort order.", 400)
+    divider = category.find("|")
+    nested_category = divider >= 0 and category[:divider].strip() and category[divider + 1 :].strip()
+    on_demand_context = not category_parent and not nested_category and not SECTION_CATEGORY_RE.fullmatch(category) and (
+        category_root == "on-demand" or category_root == "" and category not in {"", "All"}
+    )
+    if sort in {"year-asc", "year-desc"} and not on_demand_context:
+        return json_error("Year sorting is only available for On Demand channels.", 400)
     try:
         offset = max(0, int(request.args.get("offset", "0")))
         limit = min(PAGE_SIZE_MAX, max(1, int(request.args.get("limit", str(PAGE_SIZE_DEFAULT)))))
@@ -825,6 +877,10 @@ def get_items():
             items.sort(key=lambda item: item["name"].casefold(), reverse=True)
         elif sort == "category":
             items.sort(key=lambda item: (item["category"].casefold(), item["name"].casefold()))
+        elif sort == "year-asc":
+            items.sort(key=lambda item: title_year_sort_key(item, False))
+        elif sort == "year-desc":
+            items.sort(key=lambda item: title_year_sort_key(item, True))
         elif sort == "favorites":
             items.sort(key=lambda item: hashlib.sha256(item["url"].encode("utf-8")).hexdigest() not in favorite_keys)
         elif sort == "recently-played":
@@ -881,16 +937,35 @@ def proxy_stream(item_id):
     with recording_lock:
         if recording["status"] in {"starting", "recording", "stopping"} and recording["item_id"] != item_id:
             return json_error("Stop the active recording before switching channels.", 409)
+    queue_started = time.monotonic()
+    lease = upstream_request_queue.acquire(UPSTREAM_QUEUE_TIMEOUT)
+    queue_wait = time.monotonic() - queue_started
+    if lease is None:
+        logging.warning("upstream stream queue timed out id=%d wait_s=%.1f", item_id, queue_wait)
+        response, status = json_error("The stream is busy. Try again shortly.", 503)
+        response.headers["Retry-After"] = "2"
+        return response, status
+    if queue_wait >= 0.1:
+        logging.info("upstream stream request queued id=%d wait_s=%.1f", item_id, queue_wait)
+    with recording_lock:
+        if recording["status"] in {"starting", "recording", "stopping"} and recording["item_id"] != item_id:
+            upstream_request_queue.release(lease)
+            return json_error("Stop the active recording before switching channels.", 409)
     tap = StreamTap(item_id)
+    tap.upstream_lease = lease
     if not register_stream_tap(tap):
+        release_stream_tap(tap)
         return json_error("A playback connection for this channel is already active.", 409)
     headers = {"Accept-Encoding": "identity"}
     if stream_type != "mpegts" and request.headers.get("Range"):
         headers["Range"] = request.headers["Range"]
+    upstream = None
     try:
         upstream = requests.get(stream_url, headers=headers, stream=True, timeout=(10, 60))
         upstream.raise_for_status()
     except requests.RequestException as exc:
+        if upstream is not None:
+            upstream.close()
         release_stream_tap(tap)
         logging.error("stream request failed (%s)", type(exc).__name__)
         return json_error("Could not connect to this stream.", 502)
@@ -959,6 +1034,7 @@ def proxy_stream(item_id):
                     transcoder.wait()
                 transcoder.stdout.close()
                 logging.debug("stopped FFmpeg audio conversion for stream %d", item_id)
+                release_stream_tap(tap)
 
         return Response(stream_with_context(relay_transcoded()), headers=response_headers, direct_passthrough=True)
 

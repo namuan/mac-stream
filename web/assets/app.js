@@ -198,6 +198,24 @@ function categoryTree() {
   return [...onDemand, ...liveTvGroups].sort((left, right) => left.name.localeCompare(right.name, undefined, { sensitivity: "base" }));
 }
 
+function isOnDemandContext() {
+  const category = state.category;
+  const divider = category.indexOf("|");
+  const nestedCategory = divider >= 0 && category.slice(0, divider).trim() && category.slice(divider + 1).trim();
+  return !state.categoryParent && !nestedCategory && !/^▼{3}\s.+\s▼{3}$/.test(category) && (
+    state.categoryRoot === "on-demand" || state.categoryRoot === "" && category !== "All"
+  );
+}
+
+function updateChannelSortOptions() {
+  const onDemand = isOnDemandContext();
+  for (const option of elements.channelSort.querySelectorAll("[data-on-demand]")) option.hidden = !onDemand;
+  if (!onDemand && state.sort.startsWith("year-")) {
+    state.sort = "playlist";
+    elements.channelSort.value = state.sort;
+  }
+}
+
 function renderCategories() {
   const fragment = document.createDocumentFragment();
   const allCount = state.categories.reduce((sum, category) => sum + category.count, 0);
@@ -212,6 +230,7 @@ function renderCategories() {
   elements.categoryModeOnDemand.setAttribute("aria-pressed", String(state.categoryRoot === "on-demand"));
   elements.categoryModeLiveTv.classList.toggle("active", state.categoryRoot === "live-tv");
   elements.categoryModeLiveTv.setAttribute("aria-pressed", String(state.categoryRoot === "live-tv"));
+  updateChannelSortOptions();
   elements.categories.querySelector(".active")?.scrollIntoView({ block: "nearest" });
 }
 
