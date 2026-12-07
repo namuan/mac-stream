@@ -9,6 +9,7 @@ let lastPlaybackStats = {};
 const elements = {
   categories: document.querySelector("#categories"),
   grid: document.querySelector("#grid"),
+  channelsPane: document.querySelector(".channels-pane"),
   favorites: document.querySelector("#favorites"),
   recentChannel: document.querySelector("#recent-channel"),
   count: document.querySelector("#result-count"),
@@ -23,6 +24,7 @@ const elements = {
   panel: document.querySelector("#connection-panel"),
   form: document.querySelector("#connection-form"),
   connection: document.querySelector("#connection-button"),
+  randomChannel: document.querySelector("#random-channel-button"),
   closeConnection: document.querySelector("#close-connection"),
   connectionHint: document.querySelector("#connection-hint"),
   playerPanel: document.querySelector("#player-panel"),
@@ -42,7 +44,16 @@ async function api(path, options = {}) {
     ...options,
     headers: { "Content-Type": "application/json", ...(options.headers || {}) }
   });
-  const data = await response.json();
+  const body = await response.text();
+  let data;
+  try {
+    data = JSON.parse(body);
+  } catch {
+    if (path === "/api/random-channel" && response.status === 404) {
+      throw new Error("Random channel API is unavailable. Restart MacStream to load the latest server code.");
+    }
+    throw new Error(`Server returned an invalid response (${response.status}).`);
+  }
   if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
   return data;
 }
@@ -326,6 +337,7 @@ function renderRecordingStatus(info) {
   recordingInfo = info;
   const active = ["starting", "recording", "stopping"].includes(info.status);
   elements.startRecording.disabled = !Number.isInteger(state.selectedId) || active;
+  elements.randomChannel.disabled = active;
   elements.stopRecording.hidden = info.status !== "recording";
   elements.stopRecording.disabled = info.status === "stopping";
   if (info.status === "recording") {
@@ -417,6 +429,29 @@ function reportPlaybackDiagnostics(stats = lastPlaybackStats, event = "stats") {
 
 for (const event of ["waiting", "stalled", "playing"]) {
   elements.player.addEventListener(event, () => reportPlaybackDiagnostics(lastPlaybackStats, event));
+}
+
+async function openChannel(item, trackRecent = true) {
+  if (["starting", "recording", "stopping"].includes(recordingInfo.status)) {
+    showStatus("Stop the recording before changing playback.", true);
+    return;
+  }
+  const category = item.category || "Uncategorized";
+  const hiddenSection = /^▼{3}\s.+\s▼{3}$/.test(category);
+  const divider = category.indexOf("|");
+  const nestedCategory = divider >= 0 && category.slice(0, divider).trim() && category.slice(divider + 1).trim();
+  state.category = hiddenSection ? "All" : category;
+  state.categoryParent = "";
+  state.categoryRoot = hiddenSection ? "" : nestedCategory ? "live-tv" : "on-demand";
+  if (nestedCategory) state.expandedCategoryParents.add(`prefix:${category.slice(0, divider).trim()}`);
+  state.categoryQuery = "";
+  state.query = "";
+  elements.categorySearch.value = "";
+  elements.search.value = "";
+  elements.channelsPane.scrollTop = 0;
+  renderCategories();
+  await loadPage(false, item.id);
+  playItem(item, trackRecent);
 }
 
 function trackRecentlyPlayed(item) {
@@ -652,18 +687,7 @@ elements.channelSort.addEventListener("change", () => {
 elements.recentChannel.addEventListener("change", () => {
   const item = state.recentlyPlayed.find(entry => entry.favoriteKey === elements.recentChannel.value);
   elements.recentChannel.value = "";
-  if (!item) return;
-  state.category = item.category;
-  state.categoryParent = "";
-  state.categoryRoot = item.category.includes("|") ? "live-tv" : /^▼{3}\s.+\s▼{3}$/.test(item.category) ? "" : "on-demand";
-  if (item.category.includes("|")) state.expandedCategoryParents.add(`prefix:${item.category.split("|", 1)[0].trim()}`);
-  state.categoryQuery = "";
-  state.query = "";
-  elements.categorySearch.value = "";
-  elements.search.value = "";
-  renderCategories();
-  loadPage(false, item.id);
-  playItem(item, false);
+  if (item) openChannel(item, false);
 });
 
 elements.refresh.addEventListener("click", async () => {
@@ -691,6 +715,18 @@ elements.refresh.addEventListener("click", async () => {
   } finally {
     elements.refresh.disabled = false;
     elements.refresh.innerHTML = "<span aria-hidden=\"true\">↻</span> Refresh";
+  }
+});
+
+elements.randomChannel.addEventListener("click", async () => {
+  elements.randomChannel.disabled = true;
+  try {
+    const item = await api("/api/random-channel");
+    await openChannel(item);
+  } catch (error) {
+    showStatus(error.message, true);
+  } finally {
+    elements.randomChannel.disabled = ["starting", "recording", "stopping"].includes(recordingInfo.status);
   }
 });
 

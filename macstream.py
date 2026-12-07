@@ -19,6 +19,7 @@ import hashlib
 import json
 import logging
 import math
+import random
 import re
 import shutil
 import subprocess
@@ -576,6 +577,20 @@ def get_state():
             "favorites": favorites,
             "recentlyPlayed": recently_played,
             "error": state.last_error,
+        })
+
+
+@app.get("/api/random-channel")
+def get_random_channel():
+    with state.lock:
+        if not state.items:
+            return json_error("No channels are available.", 404)
+        item = random.choice(state.items)
+        favorite_key = hashlib.sha256(item["url"].encode("utf-8")).hexdigest()
+        return jsonify({
+            **{field: item[field] for field in ("id", "name", "category", "logo", "streamType")},
+            "favoriteKey": favorite_key,
+            "favorite": favorite_key in set(state.config.get("favorites", [])),
         })
 
 
