@@ -32,10 +32,13 @@ from collections import Counter, deque
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import requests
 from flask import Flask, Response, jsonify, request, send_from_directory, stream_with_context
 from werkzeug.serving import make_server
+
+from playback import Once, PlaybackCancelled, PlaybackSessionManager, RangeCache, UpstreamRequestQueue
 
 BASE_DIR = Path(__file__).resolve().parent
 WEB_DIR = BASE_DIR / "web"
@@ -53,7 +56,11 @@ PAGE_SIZE_MAX = 200
 MAX_RECENTLY_PLAYED = 500
 RECORDING_QUEUE_CHUNKS = 128
 UPSTREAM_QUEUE_TIMEOUT = 60
+MAX_UPSTREAM_CONNECTIONS = 4
+VOD_CACHE_MAX_BYTES = 2 * 1024 * 1024 * 1024
 SECTION_CATEGORY_RE = re.compile(r"▼{3}\s.+\s▼{3}")
+RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
+CONTENT_RANGE_RE = re.compile(r"^bytes (\d+)-(\d+)/(\d+)$", re.IGNORECASE)
 TITLE_YEAR_RE = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
 
 
@@ -98,35 +105,6 @@ class RecordingFeed:
     def failure(self):
         with self.condition:
             return self.error
-
-
-class UpstreamRequestQueue:
-    def __init__(self):
-        self.condition = threading.Condition()
-        self.waiters = deque()
-        self.owner = None
-
-    def acquire(self, timeout):
-        ticket = object()
-        deadline = time.monotonic() + timeout
-        with self.condition:
-            self.waiters.append(ticket)
-            while self.owner is not None or self.waiters[0] is not ticket:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    self.waiters.remove(ticket)
-                    self.condition.notify_all()
-                    return None
-                self.condition.wait(remaining)
-            self.waiters.popleft()
-            self.owner = ticket
-            return ticket
-
-    def release(self, ticket):
-        with self.condition:
-            if self.owner is ticket:
-                self.owner = None
-                self.condition.notify_all()
 
 
 class StreamTap:
@@ -250,14 +228,19 @@ def load_config():
         data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
     except FileNotFoundError:
         logging.info("no saved credentials found")
-        return {}
+        return {"max_connections": 1}
     except (OSError, ValueError) as exc:
         logging.warning("could not read credentials file: %s", exc)
         return {}
     if not isinstance(data, dict):
         logging.warning("ignoring malformed credentials file")
-        return {}
+        return {"max_connections": 1}
     config = {key: str(data.get(key) or "") for key in CONFIG_KEYS}
+    try:
+        max_connections = int(data.get("max_connections", 1))
+    except (TypeError, ValueError):
+        max_connections = 1
+    config["max_connections"] = min(MAX_UPSTREAM_CONNECTIONS, max(1, max_connections))
     favorites = data.get("favorites", [])
     config["favorites"] = list(dict.fromkeys(value for value in favorites if isinstance(value, str))) if isinstance(favorites, list) else []
     recently_played = data.get("recently_played", [])
@@ -407,7 +390,9 @@ class PlaylistState:
 state = PlaylistState()
 app = Flask(__name__)
 recording_lock = threading.RLock()
-upstream_request_queue = UpstreamRequestQueue()
+upstream_request_queue = UpstreamRequestQueue(state.config.get("max_connections", 1))
+playback_sessions = PlaybackSessionManager()
+range_cache = RangeCache(CACHE_DIR / "vod", VOD_CACHE_MAX_BYTES)
 stream_taps_lock = threading.RLock()
 stream_taps_changed = threading.Condition(stream_taps_lock)
 active_streams = {}
@@ -605,6 +590,7 @@ def get_state():
         recently_played = [recent_items[key] for key in recently_played_keys if key in recent_items]
         return jsonify({
             "configured": all(state.config.get(key) for key in CONFIG_KEYS),
+            "maxConnections": state.config.get("max_connections", 1),
             "hasCache": state.cache_loaded,
             "total": len(state.items),
             "categories": state.categories(),
@@ -636,12 +622,33 @@ def get_random_channel():
         })
 
 
+@app.put("/api/settings")
+def put_settings():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return json_error("Expected playback settings.", 400)
+    max_connections = data.get("maxConnections")
+    if type(max_connections) is not int or not 1 <= max_connections <= MAX_UPSTREAM_CONNECTIONS:
+        return json_error(f"Maximum upstream connections must be between 1 and {MAX_UPSTREAM_CONNECTIONS}.", 400)
+    with state.lock:
+        config = dict(state.config)
+        config["max_connections"] = max_connections
+        save_config(config)
+        state.config = config
+        upstream_request_queue.set_limit(max_connections)
+    return jsonify({"saved": True, "maxConnections": max_connections})
+
+
 @app.post("/api/credentials")
 def put_credentials():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return json_error("Expected JSON credentials.", 400)
     config = {key: str(data.get(key) or "") for key in CONFIG_KEYS}
+    max_connections = data.get("maxConnections", state.config.get("max_connections", 1))
+    if type(max_connections) is not int or not 1 <= max_connections <= MAX_UPSTREAM_CONNECTIONS:
+        return json_error(f"Maximum upstream connections must be between 1 and {MAX_UPSTREAM_CONNECTIONS}.", 400)
+    config["max_connections"] = max_connections
     if not all(config.values()):
         return json_error("Server URL, username, and password are required.", 400)
     if not re.match(r"^https?://", config["url"], re.IGNORECASE):
@@ -651,6 +658,7 @@ def put_credentials():
         config["recently_played"] = state.config.get("recently_played", [])
         save_config(config)
         state.config = config
+        upstream_request_queue.set_limit(max_connections)
     logging.info("credentials updated")
     return jsonify({"saved": True})
 
@@ -689,6 +697,34 @@ def add_recently_played(favorite_key):
     return jsonify({"saved": True})
 
 
+@app.post("/api/playback-sessions")
+def create_playback_session():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or type(data.get("itemId")) is not int or type(data.get("generation")) is not int or data["generation"] < 1:
+        return json_error("Expected a channel and playback generation.", 400)
+    client_id = data.get("clientId")
+    if not isinstance(client_id, str) or not re.fullmatch(r"[a-f0-9]{32}", client_id):
+        return json_error("Invalid playback client.", 400)
+    with state.lock:
+        if data["itemId"] < 0 or data["itemId"] >= len(state.items):
+            return json_error("Channel not found.", 404)
+    session_id = uuid4().hex
+    session = playback_sessions.create(client_id, data["itemId"], session_id, data["generation"])
+    if not session:
+        return json_error("A newer playback request has already started.", 409)
+    logging.debug("created playback session id=%d", data["itemId"])
+    return jsonify({"sessionId": session.session_id})
+
+
+@app.delete("/api/playback-sessions/<session_id>")
+def delete_playback_session(session_id):
+    data = request.get_json(silent=True)
+    client_id = data.get("clientId") if isinstance(data, dict) else None
+    if not re.fullmatch(r"[a-f0-9]{32}", session_id) or not isinstance(client_id, str) or not re.fullmatch(r"[a-f0-9]{32}", client_id):
+        return json_error("Invalid playback session.", 400)
+    return jsonify({"cancelled": playback_sessions.cancel(session_id, client_id)})
+
+
 @app.get("/api/recording")
 def get_recording():
     return jsonify(recording_status())
@@ -705,6 +741,8 @@ def start_recording():
         if data["itemId"] < 0 or data["itemId"] >= len(state.items):
             return json_error("Channel not found.", 404)
         item = dict(state.items[data["itemId"]])
+    if is_on_demand_item(item):
+        return json_error("Recording is available for Live TV streams.", 400)
     with recording_lock:
         if recording["status"] in {"starting", "recording", "stopping"}:
             return json_error("A recording is already active.", 409)
@@ -927,20 +965,119 @@ def playback_diagnostics():
     return jsonify({"logged": True})
 
 
+def is_on_demand_item(item):
+    category = item.get("category", "")
+    return not SECTION_CATEGORY_RE.fullmatch(category) and "|" not in category
+
+
+def parse_byte_range(value, total):
+    match = RANGE_RE.fullmatch(value or "")
+    if not match:
+        return None
+    first, last = match.groups()
+    if not first and not last:
+        return None
+    if not first:
+        if total is None or int(last) == 0:
+            return None
+        start = max(0, total - int(last))
+        end = total - 1
+    else:
+        start = int(first)
+        end = int(last) if last else total - 1 if total is not None else None
+    if total is not None:
+        if start >= total:
+            return "unsatisfiable"
+        end = min(end, total - 1) if end is not None else None
+    if end is not None and end < start:
+        return None
+    return start, end
+
+
+def cached_range_response(stream_url, session):
+    entry = range_cache.acquire_existing(stream_url)
+    if not entry:
+        return None
+    keep_entry = False
+    try:
+        range_header = request.headers.get("Range")
+        if request.headers.get("If-Range") and request.headers.get("If-Range") != entry.validator:
+            return None
+        if range_header:
+            requested = parse_byte_range(range_header, entry.total)
+            if requested == "unsatisfiable":
+                response = Response(status=416, headers={"Content-Range": f"bytes */{entry.total}", "Accept-Ranges": "bytes"})
+                return response
+            if not requested:
+                return None
+            start, end = requested
+            status = 206
+        else:
+            start, end = 0, entry.total - 1
+            status = 200
+        if end is None or not entry.covers(start, end + 1):
+            return None
+        headers = {
+            "Content-Type": entry.content_type or "application/octet-stream",
+            "Content-Length": str(end - start + 1),
+            "Accept-Ranges": "bytes",
+        }
+        if status == 206:
+            headers["Content-Range"] = f"bytes {start}-{end}/{entry.total}"
+        if entry.validator:
+            headers[entry.validator_header] = entry.validator
+
+        release_lock = threading.Lock()
+        released = False
+
+        def release_entry():
+            nonlocal released
+            with release_lock:
+                if released:
+                    return
+                released = True
+            range_cache.release(entry)
+
+        def relay_cached_range():
+            try:
+                yield from entry.read(start, end + 1, session.cancelled)
+            finally:
+                release_entry()
+
+        keep_entry = True
+        logging.debug("served cached range id=%d start=%d end=%d", session.item_id, start, end)
+        response = Response(stream_with_context(relay_cached_range()), status=status, headers=headers, direct_passthrough=True)
+        response.call_on_close(release_entry)
+        return response
+    finally:
+        if not keep_entry:
+            range_cache.release(entry)
+
+
 @app.get("/api/stream/<int:item_id>")
 def proxy_stream(item_id):
     with state.lock:
         if item_id < 0 or item_id >= len(state.items):
             return json_error("Stream not found.", 404)
-        stream_url = state.items[item_id]["url"]
-        stream_type = state.items[item_id]["streamType"]
+        item = dict(state.items[item_id])
+        stream_url = item["url"]
+        stream_type = item["streamType"]
+    session = playback_sessions.get(request.args.get("sessionId", ""), item_id)
+    if not session:
+        return json_error("Playback session expired or was cancelled.", 410)
     with recording_lock:
         if recording["status"] in {"starting", "recording", "stopping"} and recording["item_id"] != item_id:
             return json_error("Stop the active recording before switching channels.", 409)
+    if stream_type != "mpegts" and is_on_demand_item(item):
+        cached_response = cached_range_response(stream_url, session)
+        if cached_response:
+            return cached_response
     queue_started = time.monotonic()
-    lease = upstream_request_queue.acquire(UPSTREAM_QUEUE_TIMEOUT)
+    lease = upstream_request_queue.acquire(UPSTREAM_QUEUE_TIMEOUT, session.cancelled, stream_url)
     queue_wait = time.monotonic() - queue_started
     if lease is None:
+        if session.cancelled.is_set():
+            return json_error("Playback session expired or was cancelled.", 410)
         logging.warning("upstream stream queue timed out id=%d wait_s=%.1f", item_id, queue_wait)
         response, status = json_error("The stream is busy. Try again shortly.", 503)
         response.headers["Retry-After"] = "2"
@@ -951,6 +1088,14 @@ def proxy_stream(item_id):
         if recording["status"] in {"starting", "recording", "stopping"} and recording["item_id"] != item_id:
             upstream_request_queue.release(lease)
             return json_error("Stop the active recording before switching channels.", 409)
+    if session.cancelled.is_set():
+        upstream_request_queue.release(lease)
+        return json_error("Playback session expired or was cancelled.", 410)
+    if stream_type != "mpegts" and is_on_demand_item(item):
+        cached_response = cached_range_response(stream_url, session)
+        if cached_response:
+            upstream_request_queue.release(lease)
+            return cached_response
     tap = StreamTap(item_id)
     tap.upstream_lease = lease
     if not register_stream_tap(tap):
@@ -961,18 +1106,21 @@ def proxy_stream(item_id):
         headers["Range"] = request.headers["Range"]
     upstream = None
     try:
-        upstream = requests.get(stream_url, headers=headers, stream=True, timeout=(10, 60))
+        upstream = session.open_upstream(lambda: requests.get(stream_url, headers=headers, stream=True, timeout=(10, 60)))
         upstream.raise_for_status()
+    except PlaybackCancelled:
+        release_stream_tap(tap)
+        return json_error("Playback session expired or was cancelled.", 410)
     except requests.RequestException as exc:
         if upstream is not None:
-            upstream.close()
+            session.close_upstream(upstream)
         release_stream_tap(tap)
         logging.error("stream request failed (%s)", type(exc).__name__)
         return json_error("Could not connect to this stream.", 502)
     response_headers = {}
     if stream_type == "mpegts":
         if not shutil.which("ffmpeg"):
-            upstream.close()
+            session.close_upstream(upstream)
             release_stream_tap(tap)
             return json_error("FFmpeg is required to play MPEG-TS streams. Install FFmpeg and restart MacStream.", 503)
         try:
@@ -984,7 +1132,7 @@ def proxy_stream(item_id):
                 bufsize=0,
             )
         except OSError:
-            upstream.close()
+            session.close_upstream(upstream)
             release_stream_tap(tap)
             logging.exception("could not start FFmpeg")
             return json_error("Could not start FFmpeg to convert this stream.", 503)
@@ -1008,10 +1156,25 @@ def proxy_stream(item_id):
                     transcoder.stdin.close()
                 except OSError:
                     pass
-                upstream.close()
+                session.close_upstream(upstream)
                 release_stream_tap(tap)
 
         threading.Thread(target=feed_transcoder, daemon=True).start()
+
+        def stop_transcoder():
+            session.close_upstream(upstream)
+            if transcoder.poll() is None:
+                transcoder.terminate()
+            try:
+                transcoder.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                transcoder.kill()
+                transcoder.wait()
+            transcoder.stdout.close()
+            logging.debug("stopped FFmpeg audio conversion for stream %d", item_id)
+            release_stream_tap(tap)
+
+        cleanup_transcoder = Once(stop_transcoder)
 
         def relay_transcoded():
             meter = TransferMeter("client-output", item_id)
@@ -1024,42 +1187,85 @@ def proxy_stream(item_id):
                     yield chunk
             finally:
                 meter.finish()
-                upstream.close()
-                if transcoder.poll() is None:
-                    transcoder.terminate()
-                try:
-                    transcoder.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    transcoder.kill()
-                    transcoder.wait()
-                transcoder.stdout.close()
-                logging.debug("stopped FFmpeg audio conversion for stream %d", item_id)
-                release_stream_tap(tap)
+                cleanup_transcoder()
 
-        return Response(stream_with_context(relay_transcoded()), headers=response_headers, direct_passthrough=True)
+        response = Response(stream_with_context(relay_transcoded()), headers=response_headers, direct_passthrough=True)
+        response.call_on_close(cleanup_transcoder)
+        return response
 
     for header in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "Cache-Control", "Last-Modified", "ETag"):
         value = upstream.headers.get(header)
         if value:
             response_headers[header] = value
+    cache_entry = None
+    cache_offset = 0
+    if stream_type != "mpegts" and is_on_demand_item(item):
+        content_range = CONTENT_RANGE_RE.fullmatch(upstream.headers.get("Content-Range", ""))
+        total = None
+        if upstream.status_code == 206 and content_range:
+            cache_offset = int(content_range.group(1))
+            total = int(content_range.group(3))
+        elif upstream.status_code == 200:
+            try:
+                total = int(upstream.headers.get("Content-Length", ""))
+            except ValueError:
+                total = None
+        if total:
+            etag = upstream.headers.get("ETag")
+            last_modified = upstream.headers.get("Last-Modified")
+            validator = etag or last_modified
+            validator_header = "ETag" if etag else "Last-Modified" if last_modified else ""
+            try:
+                cache_entry = range_cache.create_or_acquire(
+                    stream_url,
+                    total,
+                    validator,
+                    validator_header,
+                    upstream.headers.get("Content-Type", "application/octet-stream"),
+                )
+            except OSError:
+                logging.warning("could not allocate On Demand range cache id=%d", item_id)
+            if cache_entry:
+                logging.debug("caching On Demand bytes id=%d offset=%d total=%d", item_id, cache_offset, total)
+
+    def finish_native_stream():
+        nonlocal cache_entry
+        session.close_upstream(upstream)
+        if cache_entry:
+            range_cache.release(cache_entry)
+            cache_entry = None
+        release_stream_tap(tap)
+
+    cleanup_native_stream = Once(finish_native_stream)
 
     def relay():
+        nonlocal cache_entry
         meter = TransferMeter("native-client", item_id)
+        cache_position = cache_offset
         try:
             for chunk in upstream.iter_content(chunk_size=64 * 1024):
                 if chunk:
                     meter.add(len(chunk))
                     tap.publish(chunk)
+                    if cache_entry:
+                        try:
+                            cache_entry.write(cache_position, chunk)
+                            cache_position += len(chunk)
+                        except OSError:
+                            logging.warning("range cache write failed id=%d", item_id)
+                            range_cache.release(cache_entry)
+                            cache_entry = None
                     yield chunk
         except requests.RequestException as exc:
             logging.error("stream relay interrupted (%s)", type(exc).__name__)
         finally:
             meter.finish()
-            upstream.close()
-            release_stream_tap(tap)
+            cleanup_native_stream()
 
     tap.mark_ready()
-    return Response(stream_with_context(relay()), status=upstream.status_code, headers=response_headers, direct_passthrough=True)
+    response = Response(stream_with_context(relay()), status=upstream.status_code, headers=response_headers, direct_passthrough=True)
+    response.call_on_close(cleanup_native_stream)
+    return response
 
 
 def main(args):
@@ -1067,7 +1273,8 @@ def main(args):
     if args.reset:
         CONFIG_FILE.unlink(missing_ok=True)
         with state.lock:
-            state.config = {}
+            state.config = {"max_connections": 1}
+        upstream_request_queue.set_limit(1)
         logging.info("saved credentials removed")
     if args.refresh and all(state.config.get(key) for key in CONFIG_KEYS):
         try:
@@ -1091,6 +1298,7 @@ def main(args):
     except KeyboardInterrupt:
         logging.info("stopping local web server")
     finally:
+        playback_sessions.shutdown()
         shutdown_recording()
         server.server_close()
 

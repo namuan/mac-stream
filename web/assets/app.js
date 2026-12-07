@@ -1,6 +1,9 @@
 const pageSize = 100;
-const state = { category: "All", categoryParent: "", categoryRoot: "", expandedCategoryParents: new Set(), query: "", categoryQuery: "", sort: "playlist", offset: 0, total: 0, categories: [], favorites: [], recentlyPlayed: [], configured: false, loading: false, reloadPending: false, pendingFocusId: null, searchTimer: null, selectedId: null, selectedItem: null };
+const state = { category: "All", categoryParent: "", categoryRoot: "", expandedCategoryParents: new Set(), query: "", categoryQuery: "", sort: "playlist", offset: 0, total: 0, categories: [], favorites: [], recentlyPlayed: [], configured: false, maxConnections: 1, loading: false, reloadPending: false, pendingFocusId: null, searchTimer: null, selectedId: null, selectedItem: null };
 let mpegtsPlayer = null;
+let playbackGeneration = 0;
+let playbackSessionId = null;
+const playbackClientId = window.crypto?.randomUUID ? window.crypto.randomUUID().replaceAll("-", "") : Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
 let recordingInfo = { status: "idle", channel: "", elapsed: 0, filePath: "", error: "" };
 let recordingPollTimer = null;
 let recentPlayQueue = Promise.resolve();
@@ -25,10 +28,12 @@ const elements = {
   more: document.querySelector("#load-more"),
   panel: document.querySelector("#connection-panel"),
   form: document.querySelector("#connection-form"),
+  playbackSettingsForm: document.querySelector("#playback-settings-form"),
   connection: document.querySelector("#connection-button"),
   randomChannel: document.querySelector("#random-channel-button"),
   closeConnection: document.querySelector("#close-connection"),
   connectionHint: document.querySelector("#connection-hint"),
+  maxConnections: document.querySelector("#max-connections"),
   playerPanel: document.querySelector("#player-panel"),
   playerEmpty: document.querySelector("#player-empty"),
   player: document.querySelector("#video-player"),
@@ -365,7 +370,9 @@ async function toggleFavorite(item, button) {
 function renderRecordingStatus(info) {
   recordingInfo = info;
   const active = ["starting", "recording", "stopping"].includes(info.status);
-  elements.startRecording.disabled = !Number.isInteger(state.selectedId) || active;
+  const category = state.selectedItem?.category || "";
+  const liveChannel = category.includes("|") || /^▼{3}\s.+\s▼{3}$/.test(category) || state.selectedItem?.streamType === "mpegts";
+  elements.startRecording.disabled = !Number.isInteger(state.selectedId) || !liveChannel || active;
   elements.randomChannel.disabled = active;
   elements.stopRecording.hidden = info.status !== "recording";
   elements.stopRecording.disabled = info.status === "stopping";
@@ -531,7 +538,7 @@ async function openChannel(item, trackRecent = true, randomAttempt = false, rand
   renderCategories();
   await loadPage(false, item.id);
   if (randomAttempt && randomGeneration !== randomPlaybackGeneration) return;
-  playItem(item, trackRecent, randomAttempt);
+  await playItem(item, trackRecent, randomAttempt);
 }
 
 function trackRecentlyPlayed(item) {
@@ -543,7 +550,7 @@ function trackRecentlyPlayed(item) {
   }).catch(error => showStatus(error.message, true));
 }
 
-function playItem(item, trackRecent = true, randomAttempt = false) {
+async function playItem(item, trackRecent = true, randomAttempt = false) {
   if (["starting", "recording", "stopping"].includes(recordingInfo.status)) {
     showStatus("Stop the recording before changing playback.", true);
     return;
@@ -553,6 +560,7 @@ function playItem(item, trackRecent = true, randomAttempt = false) {
     return;
   }
   if (!randomAttempt) finishRandomPlayback();
+  const generation = ++playbackGeneration;
   state.selectedId = item.id;
   state.selectedItem = item;
   if (trackRecent) trackRecentlyPlayed(item);
@@ -567,52 +575,75 @@ function playItem(item, trackRecent = true, randomAttempt = false) {
   elements.playerTitle.textContent = item.name || "Unnamed channel";
   elements.playerCategory.textContent = item.category || "Uncategorized";
   elements.playerMessage.textContent = "";
+  const previousSessionId = playbackSessionId;
+  playbackSessionId = null;
   stopPlayer();
   // Only match playing events after the random pick reaches the player.
   if (randomAttempt) randomPlayback.currentId = item.id;
+  if (previousSessionId) {
+    void api(`/api/playback-sessions/${previousSessionId}`, { method: "DELETE", body: JSON.stringify({ clientId: playbackClientId }) }).catch(() => {});
+  }
   elements.playerEmpty.hidden = true;
   elements.player.hidden = false;
   elements.closePlayer.hidden = false;
-  if (item.streamType === "mpegts") {
-    if (!window.mpegts || !window.mpegts.isSupported()) {
-      elements.playerMessage.textContent = "This browser does not support MPEG-TS playback through Media Source Extensions.";
-      elements.playerPanel.scrollIntoView({ behavior: "smooth", block: "start" });
+  if (item.streamType === "mpegts" && (!window.mpegts || !window.mpegts.isSupported())) {
+    elements.playerMessage.textContent = "This browser does not support MPEG-TS playback through Media Source Extensions.";
+    elements.playerPanel.scrollIntoView({ behavior: "smooth", block: "start" });
+    return;
+  }
+  try {
+    const session = await api("/api/playback-sessions", {
+      method: "POST",
+      body: JSON.stringify({ itemId: item.id, clientId: playbackClientId, generation })
+    });
+    if (generation !== playbackGeneration || state.selectedId !== item.id) {
+      void api(`/api/playback-sessions/${session.sessionId}`, { method: "DELETE", body: JSON.stringify({ clientId: playbackClientId }) }).catch(() => {});
       return;
     }
-    mpegtsPlayer = window.mpegts.createPlayer(
-      { type: "mpegts", isLive: true, url: new URL(`/api/stream/${item.id}`, window.location.href).href },
-      {
-        enableWorker: true,
-        enableStashBuffer: true,
-        stashInitialSize: 1024 * 1024,
-        liveBufferLatencyChasing: true,
-        liveBufferLatencyMaxLatency: 5,
-        liveBufferLatencyMinRemain: 2
-      }
-    );
-    mpegtsPlayer.on(window.mpegts.Events.ERROR, () => {
-      if (state.selectedId !== item.id) return;
-      elements.playerMessage.textContent = "The stream could not be decoded. It may be unavailable or use an unsupported video codec.";
-      reportPlaybackDiagnostics(lastPlaybackStats, "error");
-      retryRandomChannel();
-    });
-    mpegtsPlayer.on(window.mpegts.Events.STATISTICS_INFO, stats => {
-      lastPlaybackStats = stats;
-      reportPlaybackDiagnostics(stats);
-    });
-    mpegtsPlayer.attachMediaElement(elements.player);
-    mpegtsPlayer.load();
-    mpegtsPlayer.play().catch(() => {
-      elements.playerMessage.textContent = "Stream connected, but playback did not start. Press Play in the controls.";
-    });
-  } else {
-    elements.player.src = `/api/stream/${item.id}`;
-    elements.player.load();
-    elements.player.play().catch(() => {
-      elements.playerMessage.textContent = "Playback did not start automatically. Press Play in the controls.";
-    });
+    playbackSessionId = session.sessionId;
+    const streamUrl = new URL(`/api/stream/${item.id}`, window.location.href);
+    streamUrl.searchParams.set("sessionId", session.sessionId);
+    if (item.streamType === "mpegts") {
+      mpegtsPlayer = window.mpegts.createPlayer(
+        { type: "mpegts", isLive: true, url: streamUrl.href },
+        {
+          enableWorker: true,
+          enableStashBuffer: true,
+          stashInitialSize: 1024 * 1024,
+          liveBufferLatencyChasing: true,
+          liveBufferLatencyMaxLatency: 5,
+          liveBufferLatencyMinRemain: 2
+        }
+      );
+      mpegtsPlayer.on(window.mpegts.Events.ERROR, () => {
+        if (generation !== playbackGeneration || state.selectedId !== item.id) return;
+        elements.playerMessage.textContent = "The stream could not be decoded. It may be unavailable or use an unsupported video codec.";
+        reportPlaybackDiagnostics(lastPlaybackStats, "error");
+        retryRandomChannel();
+      });
+      mpegtsPlayer.on(window.mpegts.Events.STATISTICS_INFO, stats => {
+        lastPlaybackStats = stats;
+        reportPlaybackDiagnostics(stats);
+      });
+      mpegtsPlayer.attachMediaElement(elements.player);
+      mpegtsPlayer.load();
+      mpegtsPlayer.play().catch(() => {
+        if (generation === playbackGeneration) elements.playerMessage.textContent = "Stream connected, but playback did not start. Press Play in the controls.";
+      });
+    } else {
+      elements.player.src = `${streamUrl.pathname}${streamUrl.search}`;
+      elements.player.load();
+      elements.player.play().catch(() => {
+        if (generation === playbackGeneration) elements.playerMessage.textContent = "Playback did not start automatically. Press Play in the controls.";
+      });
+    }
+    elements.playerPanel.scrollIntoView({ behavior: "smooth", block: "start" });
+  } catch (error) {
+    if (generation === playbackGeneration) {
+      elements.playerMessage.textContent = error.message;
+      showStatus(error.message, true);
+    }
   }
-  elements.playerPanel.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
 function stopPlayer() {
@@ -635,7 +666,11 @@ function closePlayer() {
     return;
   }
   finishRandomPlayback();
+  playbackGeneration += 1;
+  const sessionId = playbackSessionId;
+  playbackSessionId = null;
   stopPlayer();
+  if (sessionId) void api(`/api/playback-sessions/${sessionId}`, { method: "DELETE", body: JSON.stringify({ clientId: playbackClientId }) }).catch(() => {});
   elements.playerMessage.textContent = "";
   elements.playerTitle.textContent = "Select a channel";
   elements.playerCategory.textContent = "Choose a channel from the middle pane.";
@@ -715,6 +750,8 @@ async function loadState() {
   try {
     const result = await api("/api/state");
     state.configured = result.configured;
+    state.maxConnections = result.maxConnections || 1;
+    elements.maxConnections.value = String(state.maxConnections);
     state.categories = result.categories;
     state.favorites = result.favorites;
     state.recentlyPlayed = Array.isArray(result.recentlyPlayed) ? result.recentlyPlayed : [];
@@ -814,6 +851,7 @@ elements.randomChannel.addEventListener("click", () => {
 });
 
 elements.connection.addEventListener("click", () => {
+  elements.maxConnections.value = String(state.maxConnections);
   setConnectionPanel(elements.panel.hidden);
   elements.connectionHint.textContent = state.configured
     ? "Enter all three details to replace the saved connection."
@@ -826,6 +864,15 @@ elements.more.addEventListener("click", () => loadPage(true));
 elements.closePlayer.addEventListener("click", closePlayer);
 elements.startRecording.addEventListener("click", beginRecording);
 elements.stopRecording.addEventListener("click", endRecording);
+window.addEventListener("pagehide", () => {
+  if (!playbackSessionId) return;
+  fetch(`/api/playback-sessions/${playbackSessionId}`, {
+    method: "DELETE",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ clientId: playbackClientId }),
+    keepalive: true
+  });
+});
 
 function resizeColumn(column, width) {
   const layout = document.querySelector(".three-pane-layout");
@@ -877,6 +924,22 @@ elements.player.addEventListener("error", () => {
   elements.playerMessage.textContent = "This browser could not play the selected stream or its video codec. Try another channel or a browser with support for this format.";
   retryRandomChannel();
 });
+elements.playbackSettingsForm.addEventListener("submit", async event => {
+  event.preventDefault();
+  const submit = elements.playbackSettingsForm.querySelector("button[type=submit]");
+  submit.disabled = true;
+  try {
+    const maxConnections = Number(elements.maxConnections.value);
+    await api("/api/settings", { method: "PUT", body: JSON.stringify({ maxConnections }) });
+    state.maxConnections = maxConnections;
+    showStatus("Playback settings saved.");
+  } catch (error) {
+    showStatus(error.message, true);
+  } finally {
+    submit.disabled = false;
+  }
+});
+
 elements.form.addEventListener("submit", async event => {
   event.preventDefault();
   const submit = elements.form.querySelector("button[type=submit]");
@@ -885,11 +948,13 @@ elements.form.addEventListener("submit", async event => {
   const credentials = {
     url: document.querySelector("#server-url").value.trim(),
     username: document.querySelector("#username").value.trim(),
-    password: document.querySelector("#password").value
+    password: document.querySelector("#password").value,
+    maxConnections: Number(elements.maxConnections.value)
   };
   try {
     await api("/api/credentials", { method: "POST", body: JSON.stringify(credentials) });
     state.configured = true;
+    state.maxConnections = credentials.maxConnections;
     setConnectionPanel(false);
     const result = await api("/api/refresh", { method: "POST", body: "{}" });
     const current = await api("/api/state");

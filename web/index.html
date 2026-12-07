@@ -30,6 +30,10 @@
       <label>Password<input id="password" name="password" type="text" required></label>
       <div class="form-footer"><span id="connection-hint" class="muted">Enter all three details to save this connection.</span><button class="button primary" type="submit">Save and load playlist</button></div>
     </form>
+    <form id="playback-settings-form">
+      <label>Maximum simultaneous provider streams<select id="max-connections"><option value="1">1 · Safest for single-stream providers</option><option value="2">2</option><option value="3">3</option><option value="4">4</option></select></label>
+      <div class="form-footer"><span class="muted">Increase the limit only if your provider allows multiple streams.</span><button class="button secondary" type="submit">Save playback settings</button></div>
+    </form>
   </section>
 
   <div id="status" class="status" role="status" aria-live="polite" hidden></div>

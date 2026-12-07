@@ -46,6 +46,7 @@ async function setup(picks) {
   };
   const saved = [];
   const exclusions = [];
+  const sessions = [];
   const timers = new Map();
   let timerId = 0;
   let itemLoad = null;
@@ -58,6 +59,7 @@ async function setup(picks) {
       createDocumentFragment: () => Object.assign(new Element(), { fragment: true })
     },
     URL, URLSearchParams,
+    window: { crypto: { randomUUID: () => "client-id" }, location: { href: "http://localhost/" }, addEventListener() {} },
     setTimeout: callback => { timers.set(++timerId, callback); return timerId; },
     clearTimeout: id => timers.delete(id),
     fetch: async (url, { method, body }) => {
@@ -72,6 +74,11 @@ async function setup(picks) {
         const pick = picks[exclusions.length - 1];
         return pick ? response(pick) : response({ error: "No untried channels remain." }, false);
       }
+      if (url === "/api/playback-sessions" && method === "POST") {
+        const sessionId = `session-${sessions.length + 1}`;
+        sessions.push(sessionId);
+        return response({ sessionId });
+      }
       if (url.startsWith("/api/recently-played/") && method === "POST") saved.push(url.split("/").pop());
       return response({});
     }
@@ -79,7 +86,7 @@ async function setup(picks) {
   await flush();
 
   return {
-    saved, exclusions, timers,
+    saved, exclusions, sessions, timers,
     pauseItemLoad: () => {
       let release;
       itemLoad = new Promise(resolve => { release = resolve; });
@@ -97,12 +104,12 @@ test("a random retry saves only the channel that starts, even after repeated pla
   const ui = await setup([unavailable, available]);
   ui.startRandom();
   await flush();
-  assert.equal(ui.player.src, "/api/stream/1");
+  assert.equal(ui.player.src, "/api/stream/1?sessionId=session-1");
   assert.deepEqual(ui.saved, []);
 
   ui.timers.values().next().value();
   await flush();
-  assert.equal(ui.player.src, "/api/stream/2");
+  assert.equal(ui.player.src, "/api/stream/2?sessionId=session-2");
   assert.deepEqual(ui.exclusions, [[], [1]]);
   assert.deepEqual(ui.saved, []);
 
@@ -128,7 +135,7 @@ test("closing the player before random playback starts leaves history empty", as
   const ui = await setup([available]);
   ui.startRandom();
   await flush();
-  assert.equal(ui.player.src, "/api/stream/2");
+  assert.equal(ui.player.src, "/api/stream/2?sessionId=session-1");
   ui.close();
   ui.player.dispatchEvent(new Event("playing"));
   await flush();
@@ -143,7 +150,7 @@ test("manual selection still saves immediately and cancels the random attempt", 
   ui.playManually();
   await flush();
   assert.deepEqual(ui.saved, ["available"]);
-  assert.equal(ui.player.src, "/api/stream/2");
+  assert.equal(ui.player.src, "/api/stream/2?sessionId=session-2");
   ui.player.dispatchEvent(new Event("playing"));
   await flush();
   assert.deepEqual(ui.saved, ["available"]);
