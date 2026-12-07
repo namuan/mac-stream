@@ -21,14 +21,13 @@ import logging
 import math
 import re
 import shutil
-import signal
 import subprocess
 import tempfile
 import threading
 import time
 import webbrowser
 from argparse import ArgumentParser, RawDescriptionHelpFormatter
-from collections import Counter
+from collections import Counter, deque
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -51,7 +50,106 @@ ATTR_RE = re.compile(r'([\w-]+)="([^"]*)"')
 PAGE_SIZE_DEFAULT = 100
 PAGE_SIZE_MAX = 200
 MAX_RECENTLY_PLAYED = 500
+RECORDING_QUEUE_CHUNKS = 128
 SECTION_CATEGORY_RE = re.compile(r"▼{3}\s.+\s▼{3}")
+
+
+class RecordingFeed:
+    def __init__(self):
+        self.condition = threading.Condition()
+        self.chunks = deque()
+        self.closed = False
+        self.error = ""
+
+    def write(self, chunk):
+        with self.condition:
+            if self.closed:
+                return False
+            if len(self.chunks) >= RECORDING_QUEUE_CHUNKS:
+                self.closed = True
+                self.error = "Recording stopped because its encoder could not keep up with playback."
+                self.chunks.clear()
+                self.chunks.append(None)
+                self.condition.notify_all()
+                return False
+            self.chunks.append(chunk)
+            self.condition.notify()
+            return True
+
+    def finish(self, error=""):
+        with self.condition:
+            if self.closed:
+                return
+            self.closed = True
+            self.error = error
+            self.chunks.append(None)
+            self.condition.notify_all()
+
+    def read(self):
+        with self.condition:
+            while not self.chunks:
+                self.condition.wait()
+            return self.chunks.popleft()
+
+    @property
+    def failure(self):
+        with self.condition:
+            return self.error
+
+
+class StreamTap:
+    def __init__(self, item_id):
+        self.item_id = item_id
+        self.lock = threading.RLock()
+        self.active = True
+        self.ready = False
+        self.recording_feed = None
+
+    def mark_ready(self):
+        with self.lock:
+            self.ready = True
+        with stream_taps_changed:
+            stream_taps_changed.notify_all()
+
+    def attach(self, feed):
+        with self.lock:
+            if not self.active or not self.ready or self.recording_feed is not None:
+                return False
+            self.recording_feed = feed
+            return True
+
+    def detach(self, feed, error=""):
+        with self.lock:
+            if self.recording_feed is not feed:
+                return
+            self.recording_feed = None
+        feed.finish(error)
+
+    def publish(self, chunk):
+        with self.lock:
+            feed = self.recording_feed
+        if feed and not feed.write(chunk):
+            with self.lock:
+                if self.recording_feed is feed:
+                    self.recording_feed = None
+            if feed.failure:
+                logging.error("recording detached from stream %d: %s", self.item_id, feed.failure)
+
+    def finish(self):
+        with self.lock:
+            self.active = False
+            feed = self.recording_feed
+            self.recording_feed = None
+        if feed:
+            feed.finish()
+
+    def is_active(self):
+        with self.lock:
+            return self.active
+
+    def is_ready(self):
+        with self.lock:
+            return self.active and self.ready
 
 
 class TransferMeter:
@@ -276,6 +374,9 @@ class PlaylistState:
 state = PlaylistState()
 app = Flask(__name__)
 recording_lock = threading.RLock()
+stream_taps_lock = threading.RLock()
+stream_taps_changed = threading.Condition(stream_taps_lock)
+active_streams = {}
 recording = {
     "status": "idle",
     "channel": "",
@@ -283,9 +384,10 @@ recording = {
     "temp_path": None,
     "output_path": None,
     "process": None,
-    "upstream": None,
+    "stream_tap": None,
+    "feed": None,
+    "item_id": None,
     "thread": None,
-    "stop_requested": False,
     "error": "",
 }
 
@@ -303,27 +405,63 @@ def recording_status():
         }
 
 
-def run_recording(upstream, process, temp_path, output_path):
+def register_stream_tap(tap):
+    with stream_taps_changed:
+        current = active_streams.get(tap.item_id)
+        if current and current.is_active():
+            return False
+        active_streams[tap.item_id] = tap
+        stream_taps_changed.notify_all()
+        return True
+
+
+def active_stream_tap(item_id, timeout=5):
+    deadline = time.monotonic() + timeout
+    with stream_taps_changed:
+        while True:
+            tap = active_streams.get(item_id)
+            if tap and tap.is_ready():
+                return tap
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            stream_taps_changed.wait(remaining)
+
+
+def release_stream_tap(tap):
+    tap.finish()
+    with stream_taps_changed:
+        if active_streams.get(tap.item_id) is tap:
+            active_streams.pop(tap.item_id, None)
+        stream_taps_changed.notify_all()
+
+
+def run_recording(tap, feed, process, temp_path, output_path):
     input_error = ""
     final_status = "failed"
     final_error = "The stream ended before FFmpeg could create a playable recording."
     try:
-        for chunk in upstream.iter_content(chunk_size=64 * 1024):
-            if chunk:
-                process.stdin.write(chunk)
-    except (OSError, requests.RequestException) as exc:
+        while True:
+            chunk = feed.read()
+            if chunk is None:
+                break
+            process.stdin.write(chunk)
+    except OSError as exc:
         input_error = type(exc).__name__
+        tap.detach(feed, "Recording input failed while writing to FFmpeg.")
     finally:
-        upstream.close()
         try:
             process.stdin.close()
         except OSError:
             pass
     return_code = process.wait()
-    with recording_lock:
-        stopped = recording["stop_requested"]
+    feed_error = feed.failure
     try:
-        if temp_path.exists() and temp_path.stat().st_size > 0 and (return_code == 0 or stopped and return_code in {-signal.SIGINT, 255}):
+        if feed_error:
+            final_error = feed_error
+            temp_path.unlink(missing_ok=True)
+            logging.error("recording failed for stream %d: %s", tap.item_id, feed_error)
+        elif not input_error and temp_path.exists() and temp_path.stat().st_size > 0 and return_code == 0:
             temp_path.replace(output_path)
             output_path.chmod(0o600)
             final_status = "completed"
@@ -341,30 +479,28 @@ def run_recording(upstream, process, temp_path, output_path):
         recording["status"] = final_status
         recording["error"] = final_error
         recording["process"] = None
-        recording["upstream"] = None
+        recording["stream_tap"] = None
+        recording["feed"] = None
+        recording["item_id"] = None
         recording["thread"] = None
 
 
 def shutdown_recording():
     with recording_lock:
-        if recording["status"] not in {"recording", "stopping"}:
+        if recording["status"] not in {"starting", "recording", "stopping"}:
             return
         recording["status"] = "stopping"
-        recording["stop_requested"] = True
+        tap = recording["stream_tap"]
+        feed = recording["feed"]
         process = recording["process"]
-        upstream = recording["upstream"]
         worker = recording["thread"]
-    upstream.close()
-    worker.join(timeout=10)
-    if worker.is_alive():
-        try:
-            process.send_signal(signal.SIGINT)
-        except ProcessLookupError:
-            pass
-        worker.join(timeout=5)
-    if worker.is_alive():
-        process.kill()
-        worker.join(timeout=5)
+    if tap and feed:
+        tap.detach(feed)
+    if worker:
+        worker.join(timeout=10)
+        if worker.is_alive() and process:
+            process.kill()
+            worker.join(timeout=5)
 
 
 def json_error(message, status):
@@ -522,17 +658,22 @@ def start_recording():
             "temp_path": None,
             "output_path": None,
             "process": None,
-            "upstream": None,
+            "stream_tap": None,
+            "feed": None,
+            "item_id": item["id"],
             "thread": None,
-            "stop_requested": False,
             "error": "",
         })
-    upstream = None
+    tap = active_stream_tap(item["id"])
+    if not tap:
+        with recording_lock:
+            recording["status"] = "failed"
+            recording["error"] = "Start playback before recording. Recording shares the active playback connection."
+        return json_error("Start playback before recording. Recording shares the active playback connection.", 409)
     temp_path = None
     output_path = None
+    process = None
     try:
-        upstream = requests.get(item["url"], headers={"Accept-Encoding": "identity"}, stream=True, timeout=(10, 60))
-        upstream.raise_for_status()
         RECORDINGS_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
         RECORDINGS_DIR.chmod(0o700)
         safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", item["name"]).strip("._-")[:80] or "channel"
@@ -547,17 +688,10 @@ def start_recording():
             stderr=subprocess.DEVNULL,
             bufsize=0,
         )
-    except requests.RequestException as exc:
-        if upstream:
-            upstream.close()
-        with recording_lock:
-            recording["status"] = "failed"
-            recording["error"] = "Could not connect to this stream."
-        logging.error("recording source request failed (%s)", type(exc).__name__)
-        return json_error("Could not connect to this stream.", 502)
     except OSError:
-        if upstream:
-            upstream.close()
+        if process and process.poll() is None:
+            process.kill()
+            process.wait()
         if temp_path:
             temp_path.unlink(missing_ok=True)
         with recording_lock:
@@ -565,18 +699,28 @@ def start_recording():
             recording["error"] = "Could not start the recording."
         logging.exception("could not start recording")
         return json_error("Could not start the recording. Check that FFmpeg can encode H.264 and AAC.", 503)
+    feed = RecordingFeed()
+    if not tap.attach(feed):
+        process.stdin.close()
+        process.wait()
+        temp_path.unlink(missing_ok=True)
+        with recording_lock:
+            recording["status"] = "failed"
+            recording["error"] = "The playback stream ended before recording could start."
+        return json_error("The playback stream ended before recording could start. Try again.", 409)
     with recording_lock:
         recording.update({
             "status": "recording",
             "temp_path": temp_path,
             "output_path": output_path,
             "process": process,
-            "upstream": upstream,
+            "stream_tap": tap,
+            "feed": feed,
         })
-        worker = threading.Thread(target=run_recording, args=(upstream, process, temp_path, output_path), daemon=True)
+        worker = threading.Thread(target=run_recording, args=(tap, feed, process, temp_path, output_path), daemon=True)
         recording["thread"] = worker
         worker.start()
-    logging.info("recording started for channel %d", item["id"])
+    logging.info("recording attached to playback stream for channel %d", item["id"])
     return jsonify(recording_status())
 
 
@@ -586,10 +730,11 @@ def stop_recording():
         if recording["status"] != "recording":
             return json_error("There is no active recording to stop.", 409)
         recording["status"] = "stopping"
-        recording["stop_requested"] = True
-        upstream = recording["upstream"]
-    upstream.close()
-    logging.info("recording stop requested")
+        tap = recording["stream_tap"]
+        feed = recording["feed"]
+    if tap and feed:
+        tap.detach(feed)
+    logging.info("recording stop requested; playback stream remains connected")
     return jsonify(recording_status())
 
 
@@ -710,6 +855,12 @@ def proxy_stream(item_id):
             return json_error("Stream not found.", 404)
         stream_url = state.items[item_id]["url"]
         stream_type = state.items[item_id]["streamType"]
+    with recording_lock:
+        if recording["status"] in {"starting", "recording", "stopping"} and recording["item_id"] != item_id:
+            return json_error("Stop the active recording before switching channels.", 409)
+    tap = StreamTap(item_id)
+    if not register_stream_tap(tap):
+        return json_error("A playback connection for this channel is already active.", 409)
     headers = {"Accept-Encoding": "identity"}
     if stream_type != "mpegts" and request.headers.get("Range"):
         headers["Range"] = request.headers["Range"]
@@ -717,12 +868,14 @@ def proxy_stream(item_id):
         upstream = requests.get(stream_url, headers=headers, stream=True, timeout=(10, 60))
         upstream.raise_for_status()
     except requests.RequestException as exc:
+        release_stream_tap(tap)
         logging.error("stream request failed (%s)", type(exc).__name__)
         return json_error("Could not connect to this stream.", 502)
     response_headers = {}
     if stream_type == "mpegts":
         if not shutil.which("ffmpeg"):
             upstream.close()
+            release_stream_tap(tap)
             return json_error("FFmpeg is required to play MPEG-TS streams. Install FFmpeg and restart MacStream.", 503)
         try:
             transcoder = subprocess.Popen(
@@ -734,8 +887,10 @@ def proxy_stream(item_id):
             )
         except OSError:
             upstream.close()
+            release_stream_tap(tap)
             logging.exception("could not start FFmpeg")
             return json_error("Could not start FFmpeg to convert this stream.", 503)
+        tap.mark_ready()
         response_headers["Content-Type"] = "video/mp2t"
         logging.debug("started FFmpeg audio conversion for stream %d", item_id)
 
@@ -745,6 +900,7 @@ def proxy_stream(item_id):
                 for chunk in upstream.iter_content(chunk_size=64 * 1024):
                     if chunk:
                         meter.add(len(chunk))
+                        tap.publish(chunk)
                         transcoder.stdin.write(chunk)
             except (OSError, requests.RequestException) as exc:
                 logging.debug("transcoder input ended (%s)", type(exc).__name__)
@@ -755,6 +911,7 @@ def proxy_stream(item_id):
                 except OSError:
                     pass
                 upstream.close()
+                release_stream_tap(tap)
 
         threading.Thread(target=feed_transcoder, daemon=True).start()
 
@@ -793,13 +950,16 @@ def proxy_stream(item_id):
             for chunk in upstream.iter_content(chunk_size=64 * 1024):
                 if chunk:
                     meter.add(len(chunk))
+                    tap.publish(chunk)
                     yield chunk
         except requests.RequestException as exc:
             logging.error("stream relay interrupted (%s)", type(exc).__name__)
         finally:
             meter.finish()
             upstream.close()
+            release_stream_tap(tap)
 
+    tap.mark_ready()
     return Response(stream_with_context(relay()), status=upstream.status_code, headers=response_headers, direct_passthrough=True)
 
 

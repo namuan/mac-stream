@@ -364,6 +364,8 @@ async function pollRecordingStatus() {
 async function beginRecording() {
   if (!Number.isInteger(state.selectedId)) return;
   elements.startRecording.disabled = true;
+  recordingInfo = { ...recordingInfo, status: "starting", channel: state.selectedItem?.name || "" };
+  renderRecordingStatus(recordingInfo);
   try {
     const info = await api("/api/recording/start", {
       method: "POST",
@@ -372,8 +374,8 @@ async function beginRecording() {
     renderRecordingStatus(info);
     pollRecordingStatus();
   } catch (error) {
-    elements.recordingStatus.textContent = error.message;
-    elements.startRecording.disabled = false;
+    recordingInfo = { status: "failed", channel: "", elapsed: 0, filePath: "", error: error.message };
+    renderRecordingStatus(recordingInfo);
   }
 }
 
@@ -382,7 +384,6 @@ async function endRecording() {
   try {
     const info = await api("/api/recording/stop", { method: "POST", body: "{}" });
     renderRecordingStatus(info);
-    if (state.selectedItem) playItem(state.selectedItem);
     pollRecordingStatus();
   } catch (error) {
     elements.recordingStatus.textContent = error.message;
@@ -428,6 +429,10 @@ function trackRecentlyPlayed(item) {
 }
 
 function playItem(item, trackRecent = true) {
+  if (["starting", "recording", "stopping"].includes(recordingInfo.status)) {
+    showStatus("Stop the recording before changing playback.", true);
+    return;
+  }
   if (!Number.isInteger(item.id)) {
     showStatus("This playlist entry does not have a stream URL.", true);
     return;
@@ -505,6 +510,10 @@ function stopPlayer() {
 }
 
 function closePlayer() {
+  if (["starting", "recording", "stopping"].includes(recordingInfo.status)) {
+    showStatus("Stop the recording before closing playback.", true);
+    return;
+  }
   stopPlayer();
   elements.playerMessage.textContent = "";
   elements.playerTitle.textContent = "Select a channel";
