@@ -48,3 +48,9 @@ Playback support depends on the selected stream's container, codecs, and browser
 ## Development
 
 The UI is plain HTML, CSS, and JavaScript under `web/`. The Python server, playlist parser, and local API are in `macstream.py`. The sample UI concepts are under `mockups/`.
+
+Run the browser-side playback tests with Node.js (no playlist server required):
+
+```sh
+node --test tests/*.test.cjs
+```
