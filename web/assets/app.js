@@ -461,9 +461,11 @@ for (const event of ["waiting", "stalled", "playing"]) {
 }
 
 elements.player.addEventListener("playing", () => {
-  if (randomPlayback.active && randomPlayback.currentId === state.selectedId) {
+  const item = state.selectedItem;
+  if (randomPlayback.active && item && randomPlayback.currentId === item.id) {
     finishRandomPlayback();
     showStatus("");
+    trackRecentlyPlayed(item);
   }
 });
 
@@ -494,8 +496,7 @@ async function tryRandomChannel(generation = randomPlaybackGeneration) {
     randomPlayback.requesting = false;
     if (generation !== randomPlaybackGeneration || !randomPlayback.active) return;
     randomPlayback.triedIds.add(item.id);
-    randomPlayback.currentId = item.id;
-    await openChannel(item, true, true, generation);
+    await openChannel(item, false, true, generation);
     if (generation !== randomPlaybackGeneration || !randomPlayback.active || randomPlayback.currentId !== item.id) return;
     randomPlayback.timer = setTimeout(() => retryRandomChannel(generation), 20000);
   } catch (error) {
@@ -567,6 +568,8 @@ function playItem(item, trackRecent = true, randomAttempt = false) {
   elements.playerCategory.textContent = item.category || "Uncategorized";
   elements.playerMessage.textContent = "";
   stopPlayer();
+  // Only match playing events after the random pick reaches the player.
+  if (randomAttempt) randomPlayback.currentId = item.id;
   elements.playerEmpty.hidden = true;
   elements.player.hidden = false;
   elements.closePlayer.hidden = false;
