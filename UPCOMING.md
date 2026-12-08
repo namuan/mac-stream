@@ -1,6 +1,6 @@
 # Upcoming features
 
-Ten proposed features, ordered to build the playback foundation before richer viewing experiences. Features 1–3 are implemented; features 4–10 remain planned.
+Ten proposed features, ordered to build the playback foundation before richer viewing experiences. Features 1–3 and 6 are implemented; features 4–5 and 7–10 remain planned.
 
 ## 1. Connection-aware playback engine — implemented
 
@@ -37,12 +37,12 @@ Ten proposed features, ordered to build the playback foundation before richer vi
 - **Acceptance:** Schedules survive app restarts; overlapping jobs never silently exceed provider limits; completed files pass media validation; failed jobs explain why; expired jobs are marked missed rather than recorded late. Explain that the app must run and the computer must remain awake.
 - **Dependencies:** Features 1 and 4 for guide scheduling; manual scheduling does not require guide data.
 
-## 6. On Demand library and discovery
+## 6. On Demand library and discovery — implemented
 
-- **Outcome:** Browse movies and series as a library rather than a flat channel list.
-- **Approach:** Normalize titles, release years, seasons, and episodes while retaining original playlist names. Group episodes into series and add optional provider metadata or an explicitly configured external metadata source for artwork, descriptions, genres, and richer filters.
-- **Acceptance:** Series episodes appear in numeric order; ambiguous titles remain browsable without incorrect merges; missing metadata has a useful fallback; Live TV keeps its channel-focused interface; external metadata requests are opt-in.
-- **Dependencies:** Feature 1; enriched details depend on metadata availability and source licensing.
+- **Outcome:** Browse On Demand series while keeping channel browsing and Live TV focused on channels.
+- **Approach:** Derive series title, year, and season/episode values from cached playlist names. Group only explicit `SxxExx` patterns and preserve original names. Use existing categories as filters; do not make external metadata requests.
+- **Acceptance:** Episodes sort numerically by season and episode; ambiguous titles are not force-grouped; episodes remain playable without exposing stream URLs to the browser; Live TV retains its existing view.
+- **Dependencies:** Feature 1.
 
 ## 7. Continue watching and episode playback
 

@@ -38,6 +38,7 @@ import requests
 from flask import Flask, Response, jsonify, request, send_from_directory, stream_with_context
 from werkzeug.serving import make_server
 
+from ondemand import build_index, library_item, matching_episodes, matching_series
 from playback import LiveBuffer, LiveBufferExpired, Once, PlaybackCancelled, PlaybackSessionManager, RangeCache, UpstreamRequestQueue
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -416,6 +417,9 @@ range_cache = RangeCache(CACHE_DIR / "vod", VOD_CACHE_MAX_BYTES)
 stream_taps_lock = threading.RLock()
 stream_taps_changed = threading.Condition(stream_taps_lock)
 active_streams = {}
+library_index_lock = threading.Lock()
+library_index_source = None
+library_index = None
 recording = {
     "status": "idle",
     "channel": "",
@@ -963,6 +967,68 @@ def get_items():
             for item in page
         ]
     return jsonify({"items": public_page, "offset": offset, "limit": limit, "total": total})
+
+
+def get_library_index(items):
+    global library_index_source, library_index
+    with library_index_lock:
+        if library_index_source is not items:
+            library_index = build_index(items, SECTION_CATEGORY_RE)
+            library_index_source = items
+        return library_index
+
+
+def public_library_item(item, favorite_keys):
+    public_item = library_item(item)
+    favorite_key = hashlib.sha256(item["url"].encode("utf-8")).hexdigest()
+    public_item["favoriteKey"] = favorite_key
+    public_item["favorite"] = favorite_key in favorite_keys
+    return public_item
+
+
+@app.get("/api/library")
+def get_library():
+    view = request.args.get("view", "series")
+    if view not in {"series", "episodes"}:
+        return json_error("Invalid library view.", 400)
+    query = request.args.get("q", "").strip()
+    category = request.args.get("category", "")
+    series_key = request.args.get("seriesKey", "")
+    sort = request.args.get("sort", "title-asc")
+    if sort not in {"title-asc", "year-desc", "year-asc"}:
+        return json_error("Invalid library sort order.", 400)
+    try:
+        offset = max(0, int(request.args.get("offset", "0")))
+        limit = min(PAGE_SIZE_MAX, max(1, int(request.args.get("limit", str(PAGE_SIZE_DEFAULT)))))
+    except ValueError:
+        return json_error("Invalid pagination values.", 400)
+    with state.lock:
+        items = state.items
+        favorite_keys = set(state.config.get("favorites", []))
+    index = get_library_index(items)
+    if view == "series":
+        matches = matching_series(index["series"], query, category)
+        if sort == "year-desc":
+            matches.sort(key=lambda group: (group["year"] is None, -(group["year"] or 0), group["title"].casefold()))
+        elif sort == "year-asc":
+            matches.sort(key=lambda group: (group["year"] is None, group["year"] or 0, group["title"].casefold()))
+        else:
+            matches.sort(key=lambda group: group["title"].casefold())
+        total = len(matches)
+        page = [
+            {key: group[key] for key in ("key", "title", "year", "categories", "episodeCount")}
+            for group in matches[offset : offset + limit]
+        ]
+        return jsonify({"view": view, "items": page, "offset": offset, "limit": limit, "total": total})
+    if not re.fullmatch(r"[a-f0-9]{64}", series_key):
+        return json_error("A valid series key is required.", 400)
+    group = index["series"].get(series_key)
+    if not group:
+        return json_error("Series not found.", 404)
+    matches = matching_episodes(group["episodes"], query, category)
+    total = len(matches)
+    page = [public_library_item(item, favorite_keys) for item in matches[offset : offset + limit]]
+    return jsonify({"view": view, "title": group["title"], "items": page, "offset": offset, "limit": limit, "total": total})
 
 
 @app.post("/api/playback-diagnostics")

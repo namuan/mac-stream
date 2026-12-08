@@ -1,5 +1,5 @@
 const pageSize = 100;
-const state = { category: "All", categoryParent: "", categoryRoot: "", expandedCategoryParents: new Set(), query: "", categoryQuery: "", sort: "playlist", offset: 0, total: 0, categories: [], favorites: [], recentlyPlayed: [], configured: false, maxConnections: 1, loading: false, reloadPending: false, pendingFocusId: null, searchTimer: null, selectedId: null, selectedItem: null };
+const state = { category: "All", categoryParent: "", categoryRoot: "", expandedCategoryParents: new Set(), query: "", categoryQuery: "", sort: "playlist", contentView: "channels", seriesKey: "", offset: 0, total: 0, categories: [], favorites: [], recentlyPlayed: [], configured: false, maxConnections: 1, loading: false, reloadPending: false, pendingFocusId: null, searchTimer: null, selectedId: null, selectedItem: null };
 let mpegtsPlayer = null;
 let playbackGeneration = 0;
 let playbackSessionId = null;
@@ -30,6 +30,9 @@ const elements = {
   favorites: document.querySelector("#favorites"),
   recentChannel: document.querySelector("#recent-channel"),
   count: document.querySelector("#result-count"),
+  channelsTitle: document.querySelector("#channels-title"),
+  libraryViews: document.querySelector("#library-view-controls"),
+  libraryBack: document.querySelector("#library-back"),
   status: document.querySelector("#status"),
   search: document.querySelector("#search"),
   categorySearch: document.querySelector("#category-search"),
@@ -108,7 +111,10 @@ function selectCategory(category, parent = "", root = "") {
   state.category = category;
   state.categoryParent = parent;
   state.categoryRoot = root;
+  if (root !== "on-demand" && state.contentView !== "channels") state.contentView = "channels";
+  state.seriesKey = "";
   renderCategories();
+  renderLibraryControls();
   reloadItems();
 }
 
@@ -231,12 +237,32 @@ function isOnDemandContext() {
 }
 
 function updateChannelSortOptions() {
+  const library = state.categoryRoot === "on-demand" && state.contentView !== "channels";
   const onDemand = isOnDemandContext();
-  for (const option of elements.channelSort.querySelectorAll("[data-on-demand]")) option.hidden = !onDemand;
-  if (!onDemand && state.sort.startsWith("year-")) {
-    state.sort = "playlist";
-    elements.channelSort.value = state.sort;
+  for (const option of elements.channelSort.querySelectorAll("[data-channel-sort]")) option.hidden = library;
+  for (const option of elements.channelSort.querySelectorAll("[data-library-sort]")) option.hidden = !library && !onDemand;
+  if (library && !["title-asc", "year-asc", "year-desc"].includes(state.sort)) state.sort = "title-asc";
+  if (!library && !["playlist", "name-asc", "name-desc", "category", "favorites", "recently-played", "year-asc", "year-desc"].includes(state.sort)) state.sort = "playlist";
+  elements.channelSort.value = state.sort;
+}
+
+function renderLibraryControls() {
+  const available = state.categoryRoot === "on-demand";
+  elements.libraryViews.hidden = !available;
+  elements.channelsPane.classList.toggle("library-active", available && state.contentView !== "channels");
+  for (const button of elements.libraryViews.querySelectorAll("[data-view]")) {
+    const active = button.dataset.view === state.contentView;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
   }
+  elements.libraryBack.hidden = !state.seriesKey;
+  elements.channelsTitle.textContent = state.seriesKey ? "Series episodes" : state.contentView === "series" ? "Series" : "Channels";
+  elements.search.placeholder = state.contentView === "series" ? "Search series" : "Search channels";
+  elements.channelSort.setAttribute("aria-label", state.contentView === "channels" ? "Sort channels" : "Sort series");
+  document.querySelector(".channel-sort-wrap .sr-only").textContent = state.contentView === "channels" ? "Sort channels" : "Sort series";
+  elements.search.setAttribute("aria-label", state.contentView === "series" ? "Search series" : "Search channels");
+  document.querySelector(".channel-recent-wrap").hidden = available && state.contentView !== "channels";
+  updateChannelSortOptions();
 }
 
 function renderCategories() {
@@ -253,7 +279,7 @@ function renderCategories() {
   elements.categoryModeOnDemand.setAttribute("aria-pressed", String(state.categoryRoot === "on-demand"));
   elements.categoryModeLiveTv.classList.toggle("active", state.categoryRoot === "live-tv");
   elements.categoryModeLiveTv.setAttribute("aria-pressed", String(state.categoryRoot === "live-tv"));
-  updateChannelSortOptions();
+  renderLibraryControls();
   elements.categories.querySelector(".active")?.scrollIntoView({ block: "nearest" });
 }
 
@@ -267,7 +293,7 @@ function safeLogoUrl(value) {
   }
 }
 
-function makeChannelButton(item) {
+function makeChannelButton(item, onPlay = () => playItem(item)) {
   const row = document.createElement("div");
   const selected = item.id === state.selectedId;
   row.className = `channel-row${selected ? " selected" : ""}`;
@@ -278,7 +304,7 @@ function makeChannelButton(item) {
   play.className = "channel-play";
   play.setAttribute("aria-label", `Play ${item.name || "unnamed channel"}`);
   play.setAttribute("aria-pressed", String(selected));
-  play.addEventListener("click", () => playItem(item));
+  play.addEventListener("click", onPlay);
   const logo = document.createElement("span");
   logo.className = "channel-logo";
   const initial = document.createElement("span");
@@ -896,12 +922,88 @@ function closePlayer() {
   }
 }
 
+function makeSeriesCard(series) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "series-card";
+  const title = document.createElement("span");
+  title.className = "series-card-title";
+  title.textContent = series.title;
+  const meta = document.createElement("span");
+  meta.className = "series-card-meta";
+  const year = series.year ? ` · ${series.year}` : "";
+  meta.textContent = `${series.episodeCount.toLocaleString()} episodes${year} · ${series.categories.slice(0, 2).join(", ")}`;
+  button.append(title, meta);
+  button.setAttribute("aria-label", `${series.title}, ${series.episodeCount} episodes${year}`);
+  button.addEventListener("click", () => {
+    state.seriesKey = series.key;
+    state.offset = 0;
+    renderLibraryControls();
+    void loadPage(false);
+  });
+  return button;
+}
+
 function updateCount() {
   const shown = elements.grid.childElementCount;
   elements.count.textContent = `${state.total.toLocaleString()}${shown ? ` · ${shown.toLocaleString()} loaded` : ""}`;
 }
 
+async function loadLibrary(append = false) {
+  if (state.loading) {
+    if (!append) state.reloadPending = true;
+    return;
+  }
+  state.loading = true;
+  elements.more.disabled = true;
+  if (!append) {
+    state.offset = 0;
+    elements.grid.replaceChildren();
+    elements.count.textContent = "Loading library…";
+  }
+  const view = state.seriesKey ? "episodes" : "series";
+  const params = new URLSearchParams({
+    view,
+    offset: String(state.offset),
+    limit: String(pageSize),
+    category: state.category,
+    q: state.query,
+    sort: state.sort === "year-desc" || state.sort === "year-asc" ? state.sort : "title-asc",
+    ...(state.seriesKey ? { seriesKey: state.seriesKey } : {})
+  });
+  try {
+    const result = await api(`/api/library?${params}`);
+    if (result.title) elements.channelsTitle.textContent = result.title;
+    state.total = result.total;
+    const fragment = document.createDocumentFragment();
+    if (view === "series") {
+      for (const series of result.items) fragment.append(makeSeriesCard(series));
+    } else {
+      for (const item of result.items) fragment.append(makeChannelButton(item, () => openChannel(item)));
+    }
+    elements.grid.append(fragment);
+    state.offset += result.items.length;
+    elements.more.hidden = state.offset >= state.total;
+    elements.more.textContent = state.seriesKey ? "Load more episodes" : "Load more";
+    const noun = state.seriesKey ? "episodes" : "series";
+    elements.count.textContent = `${state.total.toLocaleString()} ${noun}${state.offset ? ` · ${state.offset.toLocaleString()} loaded` : ""}`;
+    if (state.total === 0) showStatus(state.configured ? "No library items match this filter." : "Connect to your Xtream server to load a playlist.");
+    else showStatus("");
+  } catch (error) {
+    showStatus(error.message, true);
+    if (!append) elements.count.textContent = "Library unavailable";
+  } finally {
+    state.loading = false;
+    elements.more.disabled = false;
+    if (state.reloadPending) {
+      state.reloadPending = false;
+      loadPage(false);
+    }
+  }
+}
+
 async function loadPage(append = false, focusId = null) {
+  if (state.categoryRoot === "on-demand" && state.contentView !== "channels") return loadLibrary(append);
   if (state.loading) {
     if (!append) {
       state.reloadPending = true;
@@ -1012,7 +1114,30 @@ elements.categorySearch.addEventListener("input", () => {
 });
 
 elements.categoryModeOnDemand.addEventListener("click", () => selectCategory("All", "", "on-demand"));
-elements.categoryModeLiveTv.addEventListener("click", () => selectCategory("All", "", "live-tv"));
+elements.categoryModeLiveTv.addEventListener("click", () => {
+  state.contentView = "channels";
+  state.seriesKey = "";
+  selectCategory("All", "", "live-tv");
+});
+
+elements.libraryViews.addEventListener("click", event => {
+  const view = event.target.closest("[data-view]")?.dataset.view;
+  if (!view || !["channels", "series"].includes(view)) return;
+  state.contentView = view;
+  state.seriesKey = "";
+  state.query = "";
+  elements.search.value = "";
+  state.sort = view === "channels" ? "playlist" : "title-asc";
+  renderLibraryControls();
+  void loadPage(false);
+});
+
+elements.libraryBack.addEventListener("click", () => {
+  state.seriesKey = "";
+  state.offset = 0;
+  renderLibraryControls();
+  void loadPage(false);
+});
 
 elements.channelSort.addEventListener("change", () => {
   state.sort = elements.channelSort.value;
