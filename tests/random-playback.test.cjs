@@ -116,6 +116,9 @@ async function setup(picks, enableMpegts = false) {
   return {
     saved, exclusions, sessions, deletedSessions, playerConfigs, timers, timerDelays,
     status: element("#status"),
+    showStatus: (message, isError) => vm.runInContext(`showStatus(${JSON.stringify(message)}, ${Boolean(isError)})`, context),
+    statusDismissTimer: () => vm.runInContext("statusDismissTimer", context),
+    pendingActionTimers: () => [...timers.keys()].filter(id => id !== vm.runInContext("statusDismissTimer", context)).length,
     fail: code => {
       element("#video-player").error = { code };
       element("#video-player").dispatchEvent(new Event("error"));
@@ -123,7 +126,8 @@ async function setup(picks, enableMpegts = false) {
     setRecordingStatus: status => vm.runInContext(`recordingInfo.status = ${JSON.stringify(status)}`, context),
     adaptiveStashSize: () => vm.runInContext("adaptiveStashInitialSize", context),
     runNextTimer: () => {
-      const [id, callback] = timers.entries().next().value;
+      const statusTimer = vm.runInContext("statusDismissTimer", context);
+      const [id, callback] = [...timers.entries()].find(([timerId]) => timerId !== statusTimer);
       timers.delete(id);
       timerDelays.delete(id);
       callback();
@@ -149,6 +153,19 @@ async function setup(picks, enableMpegts = false) {
     bufferEvent: event => element("#video-player").dispatchEvent(new Event(event))
   };
 }
+
+test("error banners dismiss automatically without an older timer hiding a newer message", async () => {
+  const ui = await setup([]);
+  ui.showStatus("First error", true);
+  const firstTimer = ui.statusDismissTimer();
+  assert.equal(ui.timerDelays.get(firstTimer), 8000);
+  ui.showStatus("Second error", true);
+  assert.equal(ui.timers.has(firstTimer), false);
+  assert.equal(ui.status.textContent, "Second error");
+  ui.timers.get(ui.statusDismissTimer())();
+  assert.equal(ui.status.hidden, true);
+  assert.equal(ui.status.textContent, "");
+});
 
 test("a random retry saves only the channel that starts, even after repeated playing events", async () => {
   const ui = await setup([unavailable, available]);
@@ -240,7 +257,7 @@ test("network recovery uses bounded exponential backoff", async () => {
 
   ui.fail(2);
   assert.match(ui.status.textContent, /after 3 retries/);
-  assert.equal(ui.timers.size, 0);
+  assert.equal(ui.pendingActionTimers(), 0);
   assert.equal(ui.sessions.length, 4);
 });
 
@@ -250,7 +267,7 @@ test("duplicate network errors schedule only one reconnect", async () => {
   await flush();
   ui.fail(2);
   ui.fail(2);
-  assert.equal(ui.timers.size, 1);
+  assert.equal(ui.pendingActionTimers(), 1);
   assert.match(ui.status.textContent, /attempt 1\/3/);
 });
 
@@ -259,11 +276,11 @@ test("manual channel selection cancels a pending reconnect", async () => {
   ui.playManually();
   await flush();
   ui.fail(2);
-  assert.equal(ui.timers.size, 1);
+  assert.equal(ui.pendingActionTimers(), 1);
 
   ui.playManually();
   await flush();
-  assert.equal(ui.timers.size, 0);
+  assert.equal(ui.pendingActionTimers(), 0);
   assert.equal(ui.sessions.length, 2);
 });
 
@@ -273,7 +290,7 @@ test("unsupported codecs are not retried", async () => {
   await flush();
   ui.fail(3);
   assert.match(ui.status.textContent, /codec/i);
-  assert.equal(ui.timers.size, 0);
+  assert.equal(ui.pendingActionTimers(), 0);
   assert.deepEqual(ui.deletedSessions, ["session-1"]);
 });
 
@@ -284,7 +301,7 @@ test("network failures during recording preserve the active playback session", a
   ui.setRecordingStatus("recording");
   ui.fail(2);
   assert.match(ui.status.textContent, /during recording/i);
-  assert.equal(ui.timers.size, 0);
+  assert.equal(ui.pendingActionTimers(), 0);
   assert.deepEqual(ui.deletedSessions, []);
 });
 

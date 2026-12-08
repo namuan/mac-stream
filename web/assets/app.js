@@ -14,6 +14,8 @@ let lastPlaybackDiagnosticAt = 0;
 let lastPlaybackStats = {};
 let playbackRecovery = { attempts: 0, timer: null, generation: 0 };
 let playbackStallTimer = null;
+let statusDismissTimer = null;
+let statusGeneration = 0;
 let liveBufferTimer = null;
 let liveBufferInfo = null;
 let liveSourceOffset = null;
@@ -94,9 +96,21 @@ async function api(path, options = {}) {
 }
 
 function showStatus(message, isError = false) {
+  clearTimeout(statusDismissTimer);
+  statusDismissTimer = null;
+  const generation = ++statusGeneration;
   elements.status.textContent = message;
   elements.status.classList.toggle("error", isError);
   elements.status.hidden = !message;
+  if (message && isError) {
+    statusDismissTimer = setTimeout(() => {
+      if (generation !== statusGeneration) return;
+      elements.status.textContent = "";
+      elements.status.classList.remove("error");
+      elements.status.hidden = true;
+      statusDismissTimer = null;
+    }, 8000);
+  }
 }
 
 function setConnectionPanel(open) {
