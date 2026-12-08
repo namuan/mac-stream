@@ -90,6 +90,9 @@ button, input { font: inherit; }
 .favorite-toggle { flex: 0 0 25px; width: 25px; height: 25px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: #a5a7af; cursor: pointer; font-size: 15px; }
 .favorite-toggle:hover, .favorite-toggle.active { background: #fff4d6; color: #cc8a00; }
 .favorite-toggle:disabled { cursor: wait; opacity: .55; }
+.channel-download { flex: 0 0 25px; width: 25px; height: 25px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: #667085; cursor: pointer; font-size: 16px; font-weight: 700; }
+.channel-download:hover { background: #e8f2ff; color: #0768ce; }
+.channel-download:focus-visible { outline: 2px solid #0879ed80; outline-offset: 1px; }
 .category-name, .channel-name { min-width: 0; flex: 1; overflow: hidden; font-size: 11px; line-height: 1.3; text-overflow: ellipsis; }
 .category-name { overflow-wrap: anywhere; white-space: normal; }
 .category-count { flex: 0 0 auto; color: #8a8c96; font-size: 9px; }
@@ -122,6 +125,24 @@ button, input { font: inherit; }
 .status { position: fixed; z-index: 5; top: 77px; left: 50%; width: min(720px, calc(100% - 28px)); padding: 11px 14px; transform: translateX(-50%); border: 1px solid #dce8f7; border-radius: 8px; background: #f0f7ff; color: #355578; font-size: 13px; box-shadow: 0 4px 18px #1018281a; }
 .status.error { border-color: #f0d0cb; background: #fff4f2; color: #9c3425; }
 .connection-panel { position: fixed; z-index: 4; top: 78px; left: 50%; width: min(840px, calc(100% - 28px)); margin: 0; padding: 21px 23px 19px; transform: translateX(-50%); border: 1px solid var(--border); border-radius: 12px; background: white; box-shadow: 0 8px 28px #15253b30; }
+.downloads-panel { position: fixed; z-index: 4; top: 78px; left: 50%; width: min(680px, calc(100% - 28px)); max-height: calc(100vh - 96px); overflow: auto; padding: 20px; transform: translateX(-50%); border: 1px solid var(--border); border-radius: 12px; background: #fff; box-shadow: 0 8px 28px #15253b30; }
+.downloads-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; padding-bottom: 14px; border-bottom: 1px solid var(--border); }
+.downloads-heading h1 { margin: 3px 0 0; font-size: 21px; }
+.downloads-heading .muted { margin: 5px 0 0; }
+.downloads-list { display: grid; gap: 10px; padding-top: 13px; }
+.downloads-empty { margin: 8px 0; color: var(--muted); font-size: 13px; }
+.download-entry { display: grid; gap: 7px; padding: 12px; border: 1px solid var(--border); border-radius: 9px; background: #fafafc; }
+.download-entry-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.download-entry h2 { min-width: 0; margin: 0; overflow-wrap: anywhere; font-size: 13px; }
+.download-entry .muted { margin: 0; font-size: 11px; overflow-wrap: anywhere; }
+.download-entry progress { width: 100%; height: 7px; accent-color: var(--blue); }
+.download-status { flex: 0 0 auto; padding: 3px 7px; border-radius: 999px; background: #edf0f5; color: #505461; font-size: 10px; font-weight: 700; text-transform: capitalize; }
+.download-status--complete { background: #e6f5eb; color: #23673a; }
+.download-status--waiting { background: #fff4d6; color: #815700; }
+.download-status--failed, .download-status--unavailable { background: #fff0ed; color: #9c3425; }
+.download-error { margin: 0; color: #9c3425; font-size: 11px; }
+.download-actions { display: flex; flex-wrap: wrap; gap: 7px; }
+.download-actions .button { min-height: 31px; font-size: 11px; }
 .panel-heading { display: flex; justify-content: space-between; gap: 20px; }
 .panel-heading h1 { margin: 2px 0 0; font-size: 21px; }
 .panel-heading .muted { margin: 7px 0 0; }
@@ -133,6 +154,8 @@ button, input { font: inherit; }
 .form-footer { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 3px; }
 @media (max-width: 720px) {
   .topbar { align-items: flex-start; flex-direction: column; gap: 11px; padding: 12px 14px; }
+  .toolbar { flex-wrap: wrap; justify-content: flex-start; }
+  .downloads-panel { top: 100px; max-height: calc(100vh - 114px); padding: 15px; }
   .favorites-bar { padding: 8px 14px; }
   .toolbar { width: 100%; }
   .search-wrap { max-width: none; }

@@ -1,6 +1,6 @@
 # Upcoming features
 
-Ten proposed features, ordered to build the playback foundation before richer viewing experiences. Features 1–3 and 6 are implemented; features 4–5 and 7–10 remain planned.
+Ten proposed features, ordered to build the playback foundation before richer viewing experiences. Features 1–3, 6, and 8 are implemented; features 4–5, 7, 9, and 10 remain planned.
 
 ## 1. Connection-aware playback engine — implemented
 
@@ -51,10 +51,10 @@ Ten proposed features, ordered to build the playback foundation before richer vi
 - **Acceptance:** Progress survives restarts and playlist reordering; completed items leave Continue Watching; countdown cancellation works; stale entries are identified rather than opening another title; Live TV never resumes to a saved movie timestamp.
 - **Dependencies:** Features 1 and 6.
 
-## 8. Offline download manager
+## 8. Offline download manager — implemented
 
 - **Outcome:** Download On Demand titles for playback without the provider connection.
-- **Approach:** Add a persistent download queue with pause, resume where byte-range support permits, progress, storage limits, and integrity checks. Yield the provider slot to interactive playback and keep incomplete files separate from finished downloads.
+- **Approach:** Add a persistent download queue with pause, resume where byte-range support permits, progress, storage limits, and integrity checks. Wait without timing out for a provider slot, give interactive playback priority, and keep incomplete files separate from finished downloads.
 - **Acceptance:** Downloads resume safely after restart when supported; changed upstream files trigger a clean restart rather than corrupt concatenation; disk exhaustion fails clearly; completed files play offline; Live TV remains a recording workflow.
 - **Dependencies:** Features 1 and 6; resumability depends on upstream range and validator support.
 

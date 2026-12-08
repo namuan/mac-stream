@@ -14,10 +14,15 @@
     <div class="toolbar">
       <button id="connection-button" class="button secondary" type="button">Connection</button>
       <button id="random-channel-button" class="button secondary" type="button">Random channel</button>
+      <button id="downloads-button" class="button secondary" type="button">Downloads</button>
       <button id="refresh-button" class="button primary" type="button"><span aria-hidden="true">↻</span> Refresh</button>
     </div>
   </header>
   <section id="favorites" class="favorites-bar" aria-label="Favorite channels" hidden></section>
+  <section id="downloads-panel" class="downloads-panel" aria-labelledby="downloads-title" hidden>
+    <div class="downloads-heading"><div><p class="eyebrow">OFFLINE LIBRARY</p><h1 id="downloads-title">Downloads</h1><p id="downloads-summary" class="muted"></p></div><button id="close-downloads" class="icon-button" type="button" aria-label="Close downloads">×</button></div>
+    <div id="downloads-list" class="downloads-list" aria-live="polite"></div>
+  </section>
 
   <section id="connection-panel" class="connection-panel" hidden>
     <div class="panel-heading">
@@ -33,7 +38,8 @@
     <form id="playback-settings-form">
       <label>Maximum simultaneous provider streams<select id="max-connections"><option value="1">1 · Safest for single-stream providers</option><option value="2">2</option><option value="3">3</option><option value="4">4</option></select></label>
       <label>Live TV rewind disk budget<select id="live-buffer-mb"><option value="64">64 MB</option><option value="128">128 MB</option><option value="256">256 MB</option><option value="512">512 MB</option><option value="1024">1 GB</option></select></label>
-      <div class="form-footer"><span class="muted">Live TV rewind uses this rolling local disk budget; older video expires automatically.</span><button class="button secondary" type="submit">Save playback settings</button></div>
+      <label>Offline download storage limit<select id="download-limit-gb"><option value="1">1 GB</option><option value="5">5 GB</option><option value="10">10 GB</option><option value="20">20 GB</option><option value="50">50 GB</option><option value="100">100 GB</option></select></label>
+      <div class="form-footer"><span class="muted">Live rewind and offline downloads use separate local storage budgets. Downloads remain in <code>~/.macstream/downloads/</code>.</span><button class="button secondary" type="submit">Save playback settings</button></div>
     </form>
   </section>
 

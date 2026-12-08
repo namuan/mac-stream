@@ -35,9 +35,10 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 import requests
-from flask import Flask, Response, jsonify, request, send_from_directory, stream_with_context
+from flask import Flask, Response, jsonify, request, send_file, send_from_directory, stream_with_context
 from werkzeug.serving import make_server
 
+from downloads import DownloadManager, DOWNLOAD_ID_RE
 from ondemand import build_index, library_item, matching_episodes, matching_series
 from playback import LiveBuffer, LiveBufferExpired, Once, PlaybackCancelled, PlaybackSessionManager, RangeCache, UpstreamRequestQueue
 
@@ -50,6 +51,7 @@ CONFIG_FILE = CONFIG_DIR / "config.json"
 CACHE_DIR = BASE_DIR / "cache"
 CACHE_FILE = CACHE_DIR / "playlist.m3u"
 RECORDINGS_DIR = CONFIG_DIR / "recordings"
+DOWNLOADS_DIR = CONFIG_DIR / "downloads"
 CONFIG_KEYS = ("url", "username", "password")
 ATTR_RE = re.compile(r'([\w-]+)="([^"]*)"')
 PAGE_SIZE_DEFAULT = 100
@@ -59,6 +61,7 @@ RECORDING_QUEUE_CHUNKS = 128
 UPSTREAM_QUEUE_TIMEOUT = 60
 MAX_UPSTREAM_CONNECTIONS = 4
 VOD_CACHE_MAX_BYTES = 2 * 1024 * 1024 * 1024
+DOWNLOAD_LIMIT_GB_DEFAULT = 20
 LIVE_BUFFER_DEFAULT_MB = 256
 LIVE_BUFFER_MIN_MB = 64
 LIVE_BUFFER_MAX_MB = 1024
@@ -244,13 +247,13 @@ def load_config():
         data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
     except FileNotFoundError:
         logging.info("no saved credentials found")
-        return {"max_connections": 1, "live_buffer_mb": LIVE_BUFFER_DEFAULT_MB}
+        return {"max_connections": 1, "live_buffer_mb": LIVE_BUFFER_DEFAULT_MB, "download_limit_gb": DOWNLOAD_LIMIT_GB_DEFAULT}
     except (OSError, ValueError) as exc:
         logging.warning("could not read credentials file: %s", exc)
-        return {}
+        return {"max_connections": 1, "live_buffer_mb": LIVE_BUFFER_DEFAULT_MB, "download_limit_gb": DOWNLOAD_LIMIT_GB_DEFAULT}
     if not isinstance(data, dict):
         logging.warning("ignoring malformed credentials file")
-        return {"max_connections": 1, "live_buffer_mb": LIVE_BUFFER_DEFAULT_MB}
+        return {"max_connections": 1, "live_buffer_mb": LIVE_BUFFER_DEFAULT_MB, "download_limit_gb": DOWNLOAD_LIMIT_GB_DEFAULT}
     config = {key: str(data.get(key) or "") for key in CONFIG_KEYS}
     try:
         max_connections = int(data.get("max_connections", 1))
@@ -262,6 +265,11 @@ def load_config():
     except (TypeError, ValueError):
         live_buffer_mb = LIVE_BUFFER_DEFAULT_MB
     config["live_buffer_mb"] = min(LIVE_BUFFER_MAX_MB, max(LIVE_BUFFER_MIN_MB, live_buffer_mb))
+    try:
+        download_limit_gb = int(data.get("download_limit_gb", DOWNLOAD_LIMIT_GB_DEFAULT))
+    except (TypeError, ValueError):
+        download_limit_gb = DOWNLOAD_LIMIT_GB_DEFAULT
+    config["download_limit_gb"] = min(100, max(1, download_limit_gb))
     favorites = data.get("favorites", [])
     config["favorites"] = list(dict.fromkeys(value for value in favorites if isinstance(value, str))) if isinstance(favorites, list) else []
     recently_played = data.get("recently_played", [])
@@ -400,6 +408,7 @@ class PlaylistState:
             self.items = parsed
             self.cache_loaded = True
             self.last_error = ""
+        download_manager.update_catalog(parsed)
         return len(parsed)
 
     def categories(self):
@@ -413,6 +422,8 @@ app = Flask(__name__)
 recording_lock = threading.RLock()
 upstream_request_queue = UpstreamRequestQueue(state.config.get("max_connections", 1))
 playback_sessions = PlaybackSessionManager()
+download_manager = DownloadManager(DOWNLOADS_DIR, upstream_request_queue, state.config.get("download_limit_gb", DOWNLOAD_LIMIT_GB_DEFAULT) * 1024 * 1024 * 1024)
+download_manager.update_catalog(state.items)
 range_cache = RangeCache(CACHE_DIR / "vod", VOD_CACHE_MAX_BYTES)
 stream_taps_lock = threading.RLock()
 stream_taps_changed = threading.Condition(stream_taps_lock)
@@ -616,6 +627,7 @@ def get_state():
             "configured": all(state.config.get(key) for key in CONFIG_KEYS),
             "maxConnections": state.config.get("max_connections", 1),
             "liveBufferMb": state.config.get("live_buffer_mb", LIVE_BUFFER_DEFAULT_MB),
+            "downloadLimitGb": state.config.get("download_limit_gb", DOWNLOAD_LIMIT_GB_DEFAULT),
             "hasCache": state.cache_loaded,
             "total": len(state.items),
             "categories": state.categories(),
@@ -654,18 +666,23 @@ def put_settings():
         return json_error("Expected playback settings.", 400)
     max_connections = data.get("maxConnections")
     live_buffer_mb = data.get("liveBufferMb")
+    download_limit_gb = data.get("downloadLimitGb", state.config.get("download_limit_gb", DOWNLOAD_LIMIT_GB_DEFAULT))
     if type(max_connections) is not int or not 1 <= max_connections <= MAX_UPSTREAM_CONNECTIONS:
         return json_error(f"Maximum upstream connections must be between 1 and {MAX_UPSTREAM_CONNECTIONS}.", 400)
     if type(live_buffer_mb) is not int or not LIVE_BUFFER_MIN_MB <= live_buffer_mb <= LIVE_BUFFER_MAX_MB:
         return json_error(f"Live buffer disk budget must be between {LIVE_BUFFER_MIN_MB} and {LIVE_BUFFER_MAX_MB} MB.", 400)
+    if type(download_limit_gb) is not int or not 1 <= download_limit_gb <= 100:
+        return json_error("Download storage limit must be between 1 and 100 GB.", 400)
     with state.lock:
         config = dict(state.config)
         config["max_connections"] = max_connections
         config["live_buffer_mb"] = live_buffer_mb
+        config["download_limit_gb"] = download_limit_gb
         save_config(config)
         state.config = config
         upstream_request_queue.set_limit(max_connections)
-    return jsonify({"saved": True, "maxConnections": max_connections, "liveBufferMb": live_buffer_mb})
+        download_manager.set_limit(download_limit_gb * 1024 * 1024 * 1024)
+    return jsonify({"saved": True, "maxConnections": max_connections, "liveBufferMb": live_buffer_mb, "downloadLimitGb": download_limit_gb})
 
 
 @app.post("/api/credentials")
@@ -679,6 +696,7 @@ def put_credentials():
         return json_error(f"Maximum upstream connections must be between 1 and {MAX_UPSTREAM_CONNECTIONS}.", 400)
     config["max_connections"] = max_connections
     config["live_buffer_mb"] = state.config.get("live_buffer_mb", LIVE_BUFFER_DEFAULT_MB)
+    config["download_limit_gb"] = state.config.get("download_limit_gb", DOWNLOAD_LIMIT_GB_DEFAULT)
     if not all(config.values()):
         return json_error("Server URL, username, and password are required.", 400)
     if not re.match(r"^https?://", config["url"], re.IGNORECASE):
@@ -753,6 +771,64 @@ def delete_playback_session(session_id):
     if not re.fullmatch(r"[a-f0-9]{32}", session_id) or not isinstance(client_id, str) or not re.fullmatch(r"[a-f0-9]{32}", client_id):
         return json_error("Invalid playback session.", 400)
     return jsonify({"cancelled": playback_sessions.cancel(session_id, client_id)})
+
+
+@app.get("/api/downloads")
+def get_downloads():
+    return jsonify(download_manager.status())
+
+
+@app.post("/api/downloads")
+def start_download():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or type(data.get("itemId")) is not int:
+        return json_error("Select an On Demand item to download.", 400)
+    with state.lock:
+        if data["itemId"] < 0 or data["itemId"] >= len(state.items):
+            return json_error("Playlist item not found.", 404)
+        item = dict(state.items[data["itemId"]])
+    if item["streamType"] != "native" or not is_on_demand_item(item):
+        return json_error("Only native On Demand files can be downloaded.", 400)
+    try:
+        return jsonify(download_manager.enqueue(item)), 202
+    except OSError:
+        logging.exception("could not queue On Demand download")
+        return json_error("Could not create the local download queue.", 507)
+
+
+@app.post("/api/downloads/<download_id>/pause")
+def pause_download(download_id):
+    if not DOWNLOAD_ID_RE.fullmatch(download_id):
+        return json_error("Invalid download.", 400)
+    if not download_manager.pause(download_id):
+        return json_error("This download cannot be paused.", 409)
+    return jsonify({"updated": True})
+
+
+@app.post("/api/downloads/<download_id>/resume")
+def resume_download(download_id):
+    if not DOWNLOAD_ID_RE.fullmatch(download_id):
+        return json_error("Invalid download.", 400)
+    if not download_manager.resume(download_id):
+        return json_error("This download cannot be resumed.", 409)
+    return jsonify({"updated": True})
+
+
+@app.delete("/api/downloads/<download_id>")
+def delete_download(download_id):
+    if not DOWNLOAD_ID_RE.fullmatch(download_id):
+        return json_error("Invalid download.", 400)
+    if not download_manager.remove(download_id):
+        return json_error("Download not found.", 404)
+    return jsonify({"deleted": True})
+
+
+@app.get("/api/downloads/<download_id>/file")
+def play_download(download_id):
+    path = download_manager.complete_path(download_id)
+    if not path:
+        return json_error("This download is not ready for playback.", 404)
+    return send_file(path, conditional=True, etag=True, max_age=0)
 
 
 @app.get("/api/recording")
@@ -1432,8 +1508,9 @@ def main(args):
     if args.reset:
         CONFIG_FILE.unlink(missing_ok=True)
         with state.lock:
-            state.config = {"max_connections": 1, "live_buffer_mb": LIVE_BUFFER_DEFAULT_MB}
+            state.config = {"max_connections": 1, "live_buffer_mb": LIVE_BUFFER_DEFAULT_MB, "download_limit_gb": DOWNLOAD_LIMIT_GB_DEFAULT}
         upstream_request_queue.set_limit(1)
+        download_manager.set_limit(DOWNLOAD_LIMIT_GB_DEFAULT * 1024 * 1024 * 1024)
         logging.info("saved credentials removed")
     if args.refresh and all(state.config.get(key) for key in CONFIG_KEYS):
         try:

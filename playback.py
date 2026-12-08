@@ -273,17 +273,21 @@ class UpstreamRequestQueue:
             self.limit = limit
             self.condition.notify_all()
 
-    def acquire(self, timeout, cancelled, key):
+    def acquire(self, timeout, cancelled, key, priority=0):
         ticket = object()
-        deadline = time.monotonic() + timeout
-        waiter = (ticket, key)
+        deadline = time.monotonic() + timeout if timeout is not None else None
+        waiter = (ticket, key, priority)
         with self.condition:
-            self.waiters.append(waiter)
+            insertion = next((index for index, queued in enumerate(self.waiters) if queued[2] > priority), len(self.waiters))
+            self.waiters.insert(insertion, waiter)
             while len(self.active) >= self.limit or key in self.active.values() or self.waiters[0][0] is not ticket:
                 if cancelled.is_set():
                     self.waiters.remove(waiter)
                     self.condition.notify_all()
                     return None
+                if deadline is None:
+                    self.condition.wait(0.25)
+                    continue
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     self.waiters.remove(waiter)
@@ -307,6 +311,10 @@ class UpstreamRequestQueue:
     def active_count(self):
         with self.condition:
             return len(self.active)
+
+    def has_waiting_priority(self, priority):
+        with self.condition:
+            return any(waiter[2] < priority for waiter in self.waiters)
 
 
 class RangeCacheEntry:

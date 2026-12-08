@@ -1,11 +1,12 @@
 const pageSize = 100;
-const state = { category: "All", categoryParent: "", categoryRoot: "", expandedCategoryParents: new Set(), query: "", categoryQuery: "", sort: "playlist", contentView: "channels", seriesKey: "", offset: 0, total: 0, categories: [], favorites: [], recentlyPlayed: [], configured: false, maxConnections: 1, loading: false, reloadPending: false, pendingFocusId: null, searchTimer: null, selectedId: null, selectedItem: null };
+const state = { category: "All", categoryParent: "", categoryRoot: "", expandedCategoryParents: new Set(), query: "", categoryQuery: "", sort: "playlist", contentView: "channels", seriesKey: "", offset: 0, total: 0, categories: [], favorites: [], recentlyPlayed: [], downloads: [], configured: false, maxConnections: 1, downloadLimitGb: 20, loading: false, reloadPending: false, pendingFocusId: null, searchTimer: null, selectedId: null, selectedItem: null };
 let mpegtsPlayer = null;
 let playbackGeneration = 0;
 let playbackSessionId = null;
 const playbackClientId = window.crypto?.randomUUID ? window.crypto.randomUUID().replaceAll("-", "") : Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
 let recordingInfo = { status: "idle", channel: "", elapsed: 0, filePath: "", error: "" };
 let recordingPollTimer = null;
+let downloadsPollTimer = null;
 let recentPlayQueue = Promise.resolve();
 let randomPlayback = { active: false, triedIds: new Set(), currentId: null, timer: null, requesting: false };
 let randomPlaybackGeneration = 0;
@@ -40,6 +41,11 @@ const elements = {
   categoryModeLiveTv: document.querySelector("#category-mode-live-tv"),
   channelSort: document.querySelector("#channel-sort"),
   refresh: document.querySelector("#refresh-button"),
+  downloadsButton: document.querySelector("#downloads-button"),
+  downloadsPanel: document.querySelector("#downloads-panel"),
+  downloadsSummary: document.querySelector("#downloads-summary"),
+  downloadsList: document.querySelector("#downloads-list"),
+  closeDownloads: document.querySelector("#close-downloads"),
   more: document.querySelector("#load-more"),
   panel: document.querySelector("#connection-panel"),
   form: document.querySelector("#connection-form"),
@@ -50,6 +56,7 @@ const elements = {
   connectionHint: document.querySelector("#connection-hint"),
   maxConnections: document.querySelector("#max-connections"),
   liveBufferMb: document.querySelector("#live-buffer-mb"),
+  downloadLimitGb: document.querySelector("#download-limit-gb"),
   playerPanel: document.querySelector("#player-panel"),
   playerEmpty: document.querySelector("#player-empty"),
   player: document.querySelector("#video-player"),
@@ -334,7 +341,166 @@ function makeChannelButton(item, onPlay = () => playItem(item)) {
   star.setAttribute("aria-pressed", String(item.favorite));
   star.addEventListener("click", () => toggleFavorite(item, star));
   row.append(play, star);
+  if (item.streamType === "native" && !isLiveItem(item)) {
+    const download = document.createElement("button");
+    const saved = state.downloads.find(entry => entry.id === item.favoriteKey);
+    download.type = "button";
+    download.className = "channel-download";
+    download.textContent = saved?.status === "complete" ? "✓" : "↓";
+    download.title = saved?.status === "complete" ? "Play downloaded file" : "Download for offline playback";
+    download.setAttribute("aria-label", `${saved?.status === "complete" ? "Play downloaded" : "Download"} ${item.name || "unnamed channel"}`);
+    download.addEventListener("click", () => {
+      const current = state.downloads.find(entry => entry.id === item.favoriteKey);
+      if (current?.status === "complete") playDownloaded(current);
+      else enqueueDownload(item);
+    });
+    row.append(download);
+  }
   return row;
+}
+
+function formatBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  const power = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
+  return `${(bytes / 1024 ** power).toFixed(power ? 1 : 0)} ${units[power]}`;
+}
+
+async function enqueueDownload(item) {
+  try {
+    await api("/api/downloads", { method: "POST", body: JSON.stringify({ itemId: item.id }) });
+    await openDownloads();
+    showStatus(`Added ${item.name || "item"} to Downloads.`);
+  } catch (error) {
+    showStatus(error.message, true);
+  }
+}
+
+function playDownloaded(download) {
+  void playItem({
+    name: download.name,
+    category: download.category,
+    streamType: "native",
+    downloadId: download.id,
+    offlineUrl: `/api/downloads/${download.id}/file`
+  }, false);
+}
+
+async function openDownloads() {
+  elements.downloadsPanel.hidden = false;
+  await refreshDownloads();
+  clearInterval(downloadsPollTimer);
+  downloadsPollTimer = setInterval(() => refreshDownloads().catch(() => {}), 1200);
+}
+
+function closeDownloads() {
+  elements.downloadsPanel.hidden = true;
+  clearInterval(downloadsPollTimer);
+  downloadsPollTimer = null;
+}
+
+async function refreshDownloads() {
+  const result = await api("/api/downloads");
+  state.downloads = result.items;
+  elements.downloadsSummary.textContent = `${formatBytes(result.usedBytes)} of ${formatBytes(result.limitBytes)} used · ${formatBytes(result.freeBytes)} free on disk`;
+  const fragment = document.createDocumentFragment();
+  if (!result.items.length) {
+    const empty = document.createElement("p");
+    empty.className = "downloads-empty";
+    empty.textContent = "No downloads yet. Use the ↓ button beside an On Demand title.";
+    fragment.append(empty);
+  }
+  for (const item of result.items) {
+    const row = document.createElement("article");
+    row.className = "download-entry";
+    row.dataset.downloadId = item.id;
+    const heading = document.createElement("div");
+    heading.className = "download-entry-heading";
+    const title = document.createElement("h2");
+    title.textContent = item.name;
+    const status = document.createElement("span");
+    status.className = `download-status download-status--${item.status}`;
+    status.textContent = item.status === "waiting" ? "waiting for provider" : item.status;
+    heading.append(title, status);
+    const meta = document.createElement("p");
+    meta.className = "muted";
+    meta.textContent = `${item.category} · ${formatBytes(item.bytesDownloaded)}${item.totalBytes ? ` of ${formatBytes(item.totalBytes)}` : ""}${item.extension ? ` · .${item.extension}` : ""}${item.status === "waiting" ? " · Playback has priority for the provider connection." : ""}`;
+    row.append(heading, meta);
+    if (item.status === "downloading" || item.status === "waiting" || item.status === "queued" || item.status === "paused") {
+      const progress = document.createElement("progress");
+      progress.max = 100;
+      progress.value = item.totalBytes ? item.progress : 0;
+      progress.setAttribute("aria-label", `${item.name} download progress`);
+      row.append(progress);
+    }
+    if (item.error) {
+      const error = document.createElement("p");
+      error.className = "download-error";
+      error.textContent = item.error;
+      row.append(error);
+    }
+    const actions = document.createElement("div");
+    actions.className = "download-actions";
+    if (item.canPlay) {
+      const play = document.createElement("button");
+      play.type = "button";
+      play.className = "button primary";
+      play.textContent = "Play offline";
+      play.addEventListener("click", () => playDownloaded(item));
+      actions.append(play);
+    }
+    if (["queued", "waiting", "downloading"].includes(item.status)) {
+      const pause = document.createElement("button");
+      pause.type = "button";
+      pause.className = "button secondary";
+      pause.textContent = "Pause";
+      pause.addEventListener("click", () => updateDownload(item.id, "pause"));
+      actions.append(pause);
+    }
+    if (["paused", "failed"].includes(item.status)) {
+      const resume = document.createElement("button");
+      resume.type = "button";
+      resume.className = "button secondary";
+      resume.textContent = "Resume";
+      resume.addEventListener("click", () => updateDownload(item.id, "resume"));
+      actions.append(resume);
+    }
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "button secondary";
+    remove.textContent = "Remove";
+    remove.addEventListener("click", () => removeDownload(item.id));
+    actions.append(remove);
+    row.append(actions);
+    fragment.append(row);
+  }
+  elements.downloadsList.replaceChildren(fragment);
+  for (const row of elements.grid.querySelectorAll(".channel-row")) {
+    const button = row.querySelector(".channel-download");
+    if (!button) continue;
+    const item = state.downloads.find(entry => entry.id === row.dataset.favoriteKey);
+    button.textContent = item?.status === "complete" ? "✓" : "↓";
+    button.title = item?.status === "complete" ? "Play downloaded file" : "Download for offline playback";
+    button.setAttribute("aria-label", `${item?.status === "complete" ? "Play downloaded" : "Download"} ${row.querySelector(".channel-name")?.textContent || "item"}`);
+  }
+}
+
+async function updateDownload(downloadId, action) {
+  try {
+    await api(`/api/downloads/${downloadId}/${action}`, { method: "POST", body: "{}" });
+    await refreshDownloads();
+  } catch (error) {
+    showStatus(error.message, true);
+  }
+}
+
+async function removeDownload(downloadId) {
+  try {
+    await api(`/api/downloads/${downloadId}`, { method: "DELETE" });
+    await refreshDownloads();
+  } catch (error) {
+    showStatus(error.message, true);
+  }
 }
 
 function renderRecentlyPlayed() {
@@ -807,7 +973,8 @@ async function playItem(item, trackRecent = true, randomAttempt = false, recover
     showStatus("Stop the recording before changing playback.", true);
     return;
   }
-  if (!Number.isInteger(item.id)) {
+  const offlinePlayback = Boolean(item.offlineUrl);
+  if (!Number.isInteger(item.id) && !offlinePlayback) {
     showStatus("This playlist entry does not have a stream URL.", true);
     return;
   }
@@ -815,7 +982,7 @@ async function playItem(item, trackRecent = true, randomAttempt = false, recover
   if (!randomAttempt) finishRandomPlayback();
   const generation = ++playbackGeneration;
   playbackRecovery.generation = generation;
-  state.selectedId = item.id;
+  state.selectedId = offlinePlayback ? null : item.id;
   state.selectedItem = item;
   if (trackRecent) trackRecentlyPlayed(item);
   lastPlaybackDiagnosticAt = 0;
@@ -840,6 +1007,16 @@ async function playItem(item, trackRecent = true, randomAttempt = false, recover
   elements.playerEmpty.hidden = true;
   elements.player.hidden = false;
   elements.closePlayer.hidden = false;
+  if (offlinePlayback) {
+    elements.liveControls.hidden = true;
+    elements.player.src = item.offlineUrl;
+    elements.player.load();
+    elements.player.play().catch(() => {
+      if (generation === playbackGeneration) elements.playerMessage.textContent = "Playback did not start automatically. Press Play in the controls.";
+    });
+    elements.playerPanel.scrollIntoView({ behavior: "smooth", block: "start" });
+    return;
+  }
   if (item.streamType === "mpegts" && (!window.mpegts || !window.mpegts.isSupported())) {
     elements.playerMessage.textContent = "This browser does not support MPEG-TS playback through Media Source Extensions.";
     elements.playerPanel.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -1064,8 +1241,10 @@ async function loadState() {
     const result = await api("/api/state");
     state.configured = result.configured;
     state.maxConnections = result.maxConnections || 1;
+    state.downloadLimitGb = result.downloadLimitGb || 20;
     elements.maxConnections.value = String(state.maxConnections);
     elements.liveBufferMb.value = String(result.liveBufferMb || 256);
+    elements.downloadLimitGb.value = String(state.downloadLimitGb);
     state.categories = result.categories;
     state.favorites = result.favorites;
     state.recentlyPlayed = Array.isArray(result.recentlyPlayed) ? result.recentlyPlayed : [];
@@ -1095,6 +1274,7 @@ async function loadState() {
         }
       }
     }
+    await refreshDownloads();
     await loadPage(false);
     if (result.error) showStatus(`${result.error}${result.hasCache ? " Showing the last cached playlist." : ""}`, true);
   } catch (error) {
@@ -1178,6 +1358,11 @@ elements.refresh.addEventListener("click", async () => {
   }
 });
 
+elements.downloadsButton.addEventListener("click", () => {
+  if (elements.downloadsPanel.hidden) void openDownloads().catch(error => showStatus(error.message, true));
+  else closeDownloads();
+});
+elements.closeDownloads.addEventListener("click", closeDownloads);
 elements.randomChannel.addEventListener("click", () => {
   if (["starting", "recording", "stopping"].includes(recordingInfo.status)) return;
   finishRandomPlayback();
@@ -1292,7 +1477,12 @@ elements.player.addEventListener("play", () => {
   startBufferedPlayback(offset);
 });
 elements.player.addEventListener("error", () => {
-  if (elements.player.hidden || !playbackSessionId) return;
+  if (elements.player.hidden) return;
+  if (!playbackSessionId && state.selectedItem?.offlineUrl) {
+    elements.playerMessage.textContent = "This browser could not play the downloaded format or codec.";
+    return;
+  }
+  if (!playbackSessionId) return;
   const source = elements.player.currentSrc || elements.player.src;
   if (source && !source.includes(`sessionId=${playbackSessionId}`)) return;
   const errorCode = elements.player.error?.code;
@@ -1313,9 +1503,11 @@ elements.playbackSettingsForm.addEventListener("submit", async event => {
   try {
     const maxConnections = Number(elements.maxConnections.value);
     const liveBufferMb = Number(elements.liveBufferMb.value);
-    await api("/api/settings", { method: "PUT", body: JSON.stringify({ maxConnections, liveBufferMb }) });
+    const downloadLimitGb = Number(elements.downloadLimitGb.value);
+    await api("/api/settings", { method: "PUT", body: JSON.stringify({ maxConnections, liveBufferMb, downloadLimitGb }) });
     state.maxConnections = maxConnections;
-    showStatus("Playback settings saved. The new rewind budget applies to future streams.");
+    state.downloadLimitGb = downloadLimitGb;
+    showStatus("Playback and download settings saved.");
   } catch (error) {
     showStatus(error.message, true);
   } finally {

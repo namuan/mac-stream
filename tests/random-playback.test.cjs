@@ -89,6 +89,7 @@ async function setup(picks, enableMpegts = false) {
     fetch: async (url, { method, body }) => {
       if (url === "/api/state") return response({ configured: true, hasCache: true, categories: [], favorites: [] });
       if (url === "/api/recording") return response({ status: "idle" });
+      if (url === "/api/downloads") return response({ items: [], usedBytes: 0, limitBytes: 1024, freeBytes: 1024 });
       if (url.startsWith("/api/live-buffer/")) return response({ ready: true, oldestOffset: 0, liveOffset: 30, availableSeconds: 30, closed: false });
       if (url.startsWith("/api/items?")) {
         if (itemLoad) await itemLoad;
