@@ -19,7 +19,7 @@ Flask and Requests are declared in the script's inline uv metadata and are insta
 
 On first launch, enter the server URL, username, and password in the app. MacStream saves them to `~/.macstream/config.json` and opens the UI at `http://127.0.0.1:8765/`.
 
-The desktop layout has three panes: categories, channels in the selected category, and playback. Search filters channels. Channels can be sorted by playlist order, name, category, favorites, or recently played. Recent plays are persisted with the local config. Select a channel to play it; MPEG-TS streams use the bundled MSE player, while other formats use the browser's native video support. Playback sessions cancel stale requests on channel changes. Upstream connection limits are configurable from 1 to 4 in the Connection panel; keep the default of 1 unless your provider permits more. The app caches On Demand byte ranges locally up to 2 GiB, serving overlapping browser requests without opening another provider connection. Use the recording controls in the player to record one live channel at a time; the finalized MP4 path is displayed when recording ends.
+The desktop layout has three panes: categories, channels in the selected category, and playback. Search filters channels. Channels can be sorted by playlist order, name, category, favorites, or recently played. Recent plays are persisted with the local config. Select a channel to play it; MPEG-TS streams use the bundled MSE player, while other formats use the browser's native video support. Playback sessions cancel stale requests on channel changes. Upstream connection limits are configurable from 1 to 4 in the Connection panel; keep the default of 1 unless your provider permits more. The app caches On Demand byte ranges locally up to 2 GiB, serving overlapping browser requests without opening another provider connection. Live TV includes Pause, rewind, and Go Live controls backed by one rolling local buffer shared with recording. Set its disk budget from 64 MB to 1 GB in playback settings; the default is 256 MB. Buffer data is owner-only and removed when the playback session ends. Use the recording controls in the player to record one live channel at a time; the finalized MP4 path is displayed when recording ends.
 
 Useful options:
 
@@ -36,10 +36,10 @@ Useful options:
 ## Data and privacy
 
 - The server binds to `127.0.0.1` only.
-- Connection details, the provider connection limit, favorite channels, and recently played channel identities are stored in `~/.macstream/config.json` with restrictive file permissions. Connection details are stored as plaintext; protect access to your user account and machine.
+- Connection details, the provider connection limit, Live TV buffer budget, favorite channels, and recently played channel identities are stored in `~/.macstream/config.json` with restrictive file permissions. Connection details are stored as plaintext; protect access to your user account and machine.
 - The playlist is cached at `cache/playlist.m3u` inside the project directory. Playlist URLs may contain provider credentials. On Demand range data is cached under `cache/vod/` and cleared when MacStream starts; both caches and M3U files are ignored by Git. Do not force-add or publish them.
 - Stream URLs are kept on the Python side and relayed to the browser through the local server.
-- Recordings are saved in `~/.macstream/recordings/` with owner-only permissions. Each recording is encoded as H.264/AAC MP4 and may use significant CPU while recording.
+- Live TV rewind data is held in a bounded owner-only ring buffer under `~/.macstream/live-buffer/`; it is not a permanent recording. Recordings are saved in `~/.macstream/recordings/` with owner-only permissions. Each recording is encoded as H.264/AAC MP4 and may use significant CPU while recording.
 
 ## Playback notes
 

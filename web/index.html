@@ -32,7 +32,8 @@
     </form>
     <form id="playback-settings-form">
       <label>Maximum simultaneous provider streams<select id="max-connections"><option value="1">1 · Safest for single-stream providers</option><option value="2">2</option><option value="3">3</option><option value="4">4</option></select></label>
-      <div class="form-footer"><span class="muted">Increase the limit only if your provider allows multiple streams.</span><button class="button secondary" type="submit">Save playback settings</button></div>
+      <label>Live TV rewind disk budget<select id="live-buffer-mb"><option value="64">64 MB</option><option value="128">128 MB</option><option value="256">256 MB</option><option value="512">512 MB</option><option value="1024">1 GB</option></select></label>
+      <div class="form-footer"><span class="muted">Live TV rewind uses this rolling local disk budget; older video expires automatically.</span><button class="button secondary" type="submit">Save playback settings</button></div>
     </form>
   </section>
 
@@ -64,6 +65,12 @@
       </div>
       <div id="player-empty" class="player-empty"><div class="play-mark">▶</div><p>Playback will appear here</p></div>
       <video id="video-player" controls playsinline preload="metadata" hidden></video>
+      <div id="live-controls" class="live-controls" hidden aria-label="Live TV rewind controls">
+        <button id="live-pause" class="button secondary" type="button">Pause</button>
+        <input id="live-seek" type="range" min="0" max="0" step="1" value="0" aria-label="Live TV buffer position" disabled>
+        <span id="live-buffer-status" class="muted" role="status" aria-live="polite">Buffering Live TV…</span>
+        <button id="live-go" class="button secondary" type="button" disabled>Go Live</button>
+      </div>
       <p id="player-message" class="player-message" role="status" aria-live="polite"></p>
       <div class="recording-controls">
         <div class="recording-actions"><button id="start-recording" class="button secondary" type="button" disabled>Start recording</button><button id="stop-recording" class="button secondary" type="button" hidden>Stop recording</button></div>

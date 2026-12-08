@@ -38,7 +38,7 @@ import requests
 from flask import Flask, Response, jsonify, request, send_from_directory, stream_with_context
 from werkzeug.serving import make_server
 
-from playback import Once, PlaybackCancelled, PlaybackSessionManager, RangeCache, UpstreamRequestQueue
+from playback import LiveBuffer, LiveBufferExpired, Once, PlaybackCancelled, PlaybackSessionManager, RangeCache, UpstreamRequestQueue
 
 BASE_DIR = Path(__file__).resolve().parent
 WEB_DIR = BASE_DIR / "web"
@@ -58,6 +58,9 @@ RECORDING_QUEUE_CHUNKS = 128
 UPSTREAM_QUEUE_TIMEOUT = 60
 MAX_UPSTREAM_CONNECTIONS = 4
 VOD_CACHE_MAX_BYTES = 2 * 1024 * 1024 * 1024
+LIVE_BUFFER_DEFAULT_MB = 256
+LIVE_BUFFER_MIN_MB = 64
+LIVE_BUFFER_MAX_MB = 1024
 SECTION_CATEGORY_RE = re.compile(r"▼{3}\s.+\s▼{3}")
 RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 CONTENT_RANGE_RE = re.compile(r"^bytes (\d+)-(\d+)/(\d+)$", re.IGNORECASE)
@@ -108,8 +111,9 @@ class RecordingFeed:
 
 
 class StreamTap:
-    def __init__(self, item_id):
+    def __init__(self, item_id, live_buffer=None):
         self.item_id = item_id
+        self.live_buffer = live_buffer
         self.lock = threading.RLock()
         self.active = True
         self.ready = False
@@ -146,6 +150,10 @@ class StreamTap:
             if feed.failure:
                 logging.error("recording detached from stream %d: %s", self.item_id, feed.failure)
 
+    def publish_output(self, chunk):
+        if self.live_buffer:
+            self.live_buffer.append(chunk)
+
     def finish(self):
         with self.lock:
             self.active = False
@@ -153,6 +161,13 @@ class StreamTap:
             self.recording_feed = None
         if feed:
             feed.finish()
+        if self.live_buffer:
+            self.live_buffer.close()
+
+    def dispose(self):
+        self.finish()
+        if self.live_buffer:
+            self.live_buffer.dispose()
 
     def is_active(self):
         with self.lock:
@@ -228,19 +243,24 @@ def load_config():
         data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
     except FileNotFoundError:
         logging.info("no saved credentials found")
-        return {"max_connections": 1}
+        return {"max_connections": 1, "live_buffer_mb": LIVE_BUFFER_DEFAULT_MB}
     except (OSError, ValueError) as exc:
         logging.warning("could not read credentials file: %s", exc)
         return {}
     if not isinstance(data, dict):
         logging.warning("ignoring malformed credentials file")
-        return {"max_connections": 1}
+        return {"max_connections": 1, "live_buffer_mb": LIVE_BUFFER_DEFAULT_MB}
     config = {key: str(data.get(key) or "") for key in CONFIG_KEYS}
     try:
         max_connections = int(data.get("max_connections", 1))
     except (TypeError, ValueError):
         max_connections = 1
     config["max_connections"] = min(MAX_UPSTREAM_CONNECTIONS, max(1, max_connections))
+    try:
+        live_buffer_mb = int(data.get("live_buffer_mb", LIVE_BUFFER_DEFAULT_MB))
+    except (TypeError, ValueError):
+        live_buffer_mb = LIVE_BUFFER_DEFAULT_MB
+    config["live_buffer_mb"] = min(LIVE_BUFFER_MAX_MB, max(LIVE_BUFFER_MIN_MB, live_buffer_mb))
     favorites = data.get("favorites", [])
     config["favorites"] = list(dict.fromkeys(value for value in favorites if isinstance(value, str))) if isinstance(favorites, list) else []
     recently_played = data.get("recently_played", [])
@@ -591,6 +611,7 @@ def get_state():
         return jsonify({
             "configured": all(state.config.get(key) for key in CONFIG_KEYS),
             "maxConnections": state.config.get("max_connections", 1),
+            "liveBufferMb": state.config.get("live_buffer_mb", LIVE_BUFFER_DEFAULT_MB),
             "hasCache": state.cache_loaded,
             "total": len(state.items),
             "categories": state.categories(),
@@ -628,15 +649,19 @@ def put_settings():
     if not isinstance(data, dict):
         return json_error("Expected playback settings.", 400)
     max_connections = data.get("maxConnections")
+    live_buffer_mb = data.get("liveBufferMb")
     if type(max_connections) is not int or not 1 <= max_connections <= MAX_UPSTREAM_CONNECTIONS:
         return json_error(f"Maximum upstream connections must be between 1 and {MAX_UPSTREAM_CONNECTIONS}.", 400)
+    if type(live_buffer_mb) is not int or not LIVE_BUFFER_MIN_MB <= live_buffer_mb <= LIVE_BUFFER_MAX_MB:
+        return json_error(f"Live buffer disk budget must be between {LIVE_BUFFER_MIN_MB} and {LIVE_BUFFER_MAX_MB} MB.", 400)
     with state.lock:
         config = dict(state.config)
         config["max_connections"] = max_connections
+        config["live_buffer_mb"] = live_buffer_mb
         save_config(config)
         state.config = config
         upstream_request_queue.set_limit(max_connections)
-    return jsonify({"saved": True, "maxConnections": max_connections})
+    return jsonify({"saved": True, "maxConnections": max_connections, "liveBufferMb": live_buffer_mb})
 
 
 @app.post("/api/credentials")
@@ -649,6 +674,7 @@ def put_credentials():
     if type(max_connections) is not int or not 1 <= max_connections <= MAX_UPSTREAM_CONNECTIONS:
         return json_error(f"Maximum upstream connections must be between 1 and {MAX_UPSTREAM_CONNECTIONS}.", 400)
     config["max_connections"] = max_connections
+    config["live_buffer_mb"] = state.config.get("live_buffer_mb", LIVE_BUFFER_DEFAULT_MB)
     if not all(config.values()):
         return json_error("Server URL, username, and password are required.", 400)
     if not re.match(r"^https?://", config["url"], re.IGNORECASE):
@@ -1054,6 +1080,43 @@ def cached_range_response(stream_url, session):
             range_cache.release(entry)
 
 
+@app.get("/api/live-buffer/<int:item_id>")
+def get_live_buffer(item_id):
+    session = playback_sessions.get(request.args.get("sessionId", ""), item_id)
+    tap = active_stream_tap(item_id, timeout=0)
+    if not session or not tap or getattr(tap, "session_id", "") != session.session_id or not tap.live_buffer:
+        return json_error("The Live TV rewind buffer is not available for this playback session.", 409)
+    return jsonify(tap.live_buffer.status())
+
+
+@app.get("/api/live-buffer/<int:item_id>/stream")
+def stream_live_buffer(item_id):
+    session = playback_sessions.get(request.args.get("sessionId", ""), item_id)
+    tap = active_stream_tap(item_id, timeout=0)
+    if not session or not tap or getattr(tap, "session_id", "") != session.session_id or not tap.live_buffer:
+        return json_error("The Live TV rewind buffer is not available for this playback session.", 409)
+    offset = request.args.get("offset")
+    try:
+        offset = float(offset) if offset is not None else None
+        if offset is not None and (not math.isfinite(offset) or offset < 0):
+            raise ValueError
+    except ValueError:
+        return json_error("Invalid Live TV rewind position.", 400)
+
+    def relay_buffer():
+        meter = TransferMeter("live-buffer-client", item_id)
+        try:
+            for chunk in tap.live_buffer.read_from(offset):
+                meter.add(len(chunk))
+                yield chunk
+        except LiveBufferExpired:
+            logging.warning("live buffer overran a seek reader for stream %d", item_id)
+        finally:
+            meter.finish()
+
+    return Response(stream_with_context(relay_buffer()), headers={"Content-Type": "video/mp2t", "Cache-Control": "no-store"}, direct_passthrough=True)
+
+
 @app.get("/api/stream/<int:item_id>")
 def proxy_stream(item_id):
     with state.lock:
@@ -1096,9 +1159,21 @@ def proxy_stream(item_id):
         if cached_response:
             upstream_request_queue.release(lease)
             return cached_response
-    tap = StreamTap(item_id)
+    live_buffer = None
+    if stream_type == "mpegts":
+        with state.lock:
+            live_buffer_mb = state.config.get("live_buffer_mb", LIVE_BUFFER_DEFAULT_MB)
+        try:
+            live_buffer = LiveBuffer(CONFIG_DIR / "live-buffer", live_buffer_mb * 1024 * 1024)
+        except OSError:
+            upstream_request_queue.release(lease)
+            logging.exception("could not allocate live buffer for stream %d", item_id)
+            return json_error("Could not create the Live TV rewind buffer. Check available disk space.", 507)
+    tap = StreamTap(item_id, live_buffer)
+    tap.session_id = session.session_id
     tap.upstream_lease = lease
     if not register_stream_tap(tap):
+        tap.dispose()
         release_stream_tap(tap)
         return json_error("A playback connection for this channel is already active.", 409)
     headers = {"Accept-Encoding": "identity"}
@@ -1109,11 +1184,13 @@ def proxy_stream(item_id):
         upstream = session.open_upstream(lambda: requests.get(stream_url, headers=headers, stream=True, timeout=(10, 60)))
         upstream.raise_for_status()
     except PlaybackCancelled:
+        tap.dispose()
         release_stream_tap(tap)
         return json_error("Playback session expired or was cancelled.", 410)
     except requests.RequestException as exc:
         if upstream is not None:
             session.close_upstream(upstream)
+        tap.dispose()
         release_stream_tap(tap)
         logging.error("stream request failed (%s)", type(exc).__name__)
         return json_error("Could not connect to this stream.", 502)
@@ -1121,6 +1198,7 @@ def proxy_stream(item_id):
     if stream_type == "mpegts":
         if not shutil.which("ffmpeg"):
             session.close_upstream(upstream)
+            tap.dispose()
             release_stream_tap(tap)
             return json_error("FFmpeg is required to play MPEG-TS streams. Install FFmpeg and restart MacStream.", 503)
         try:
@@ -1133,12 +1211,32 @@ def proxy_stream(item_id):
             )
         except OSError:
             session.close_upstream(upstream)
+            tap.dispose()
             release_stream_tap(tap)
             logging.exception("could not start FFmpeg")
             return json_error("Could not start FFmpeg to convert this stream.", 503)
         tap.mark_ready()
         response_headers["Content-Type"] = "video/mp2t"
         logging.debug("started FFmpeg audio conversion for stream %d", item_id)
+
+        def stop_transcoder():
+            session.close_upstream(upstream)
+            if transcoder.poll() is None:
+                transcoder.terminate()
+            try:
+                transcoder.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                transcoder.kill()
+                transcoder.wait()
+            transcoder.stdout.close()
+            tap.dispose()
+            release_stream_tap(tap)
+            logging.debug("stopped FFmpeg audio conversion for stream %d", item_id)
+
+        cleanup_transcoder = Once(stop_transcoder)
+        session.add_cleanup(cleanup_transcoder)
+        if session.cancelled.is_set():
+            return json_error("Playback session expired or was cancelled.", 410)
 
         def feed_transcoder():
             meter = TransferMeter("upstream", item_id)
@@ -1157,40 +1255,35 @@ def proxy_stream(item_id):
                 except OSError:
                     pass
                 session.close_upstream(upstream)
-                release_stream_tap(tap)
 
-        threading.Thread(target=feed_transcoder, daemon=True).start()
-
-        def stop_transcoder():
-            session.close_upstream(upstream)
-            if transcoder.poll() is None:
-                transcoder.terminate()
-            try:
-                transcoder.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                transcoder.kill()
-                transcoder.wait()
-            transcoder.stdout.close()
-            logging.debug("stopped FFmpeg audio conversion for stream %d", item_id)
-            release_stream_tap(tap)
-
-        cleanup_transcoder = Once(stop_transcoder)
-
-        def relay_transcoded():
-            meter = TransferMeter("client-output", item_id)
+        def capture_transcoded():
             try:
                 while True:
                     chunk = transcoder.stdout.read(64 * 1024)
                     if not chunk:
                         break
+                    tap.publish_output(chunk)
+            except OSError as exc:
+                logging.debug("transcoder output ended (%s)", type(exc).__name__)
+            finally:
+                tap.live_buffer.close()
+                release_stream_tap(tap)
+
+        threading.Thread(target=feed_transcoder, daemon=True).start()
+        threading.Thread(target=capture_transcoded, daemon=True).start()
+
+        def relay_transcoded(offset=None):
+            meter = TransferMeter("client-output", item_id)
+            try:
+                for chunk in tap.live_buffer.read_from(offset):
                     meter.add(len(chunk))
                     yield chunk
+            except LiveBufferExpired:
+                logging.warning("live buffer overran a reader for stream %d", item_id)
             finally:
                 meter.finish()
-                cleanup_transcoder()
 
         response = Response(stream_with_context(relay_transcoded()), headers=response_headers, direct_passthrough=True)
-        response.call_on_close(cleanup_transcoder)
         return response
 
     for header in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "Cache-Control", "Last-Modified", "ETag"):
@@ -1273,7 +1366,7 @@ def main(args):
     if args.reset:
         CONFIG_FILE.unlink(missing_ok=True)
         with state.lock:
-            state.config = {"max_connections": 1}
+            state.config = {"max_connections": 1, "live_buffer_mb": LIVE_BUFFER_DEFAULT_MB}
         upstream_request_queue.set_limit(1)
         logging.info("saved credentials removed")
     if args.refresh and all(state.config.get(key) for key in CONFIG_KEYS):

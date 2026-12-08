@@ -95,6 +95,10 @@ button, input { font: inherit; }
 .icon-button { width: 32px; height: 32px; border: 0; border-radius: 7px; background: #ffffff12; color: #dedfe4; cursor: pointer; font-size: 23px; }
 .icon-button:hover { background: #ffffff22; }
 #video-player { display: block; width: 100%; max-height: calc(100vh - 155px); min-height: 0; flex: 1 1 auto; border-radius: 8px; background: #050506; object-fit: contain; }
+.live-controls { display: flex; flex: 0 0 auto; align-items: center; gap: 9px; padding-top: 10px; }
+.live-controls input { min-width: 60px; flex: 1 1 auto; accent-color: #3b9cbe; }
+.live-controls .muted { flex: 0 0 auto; color: #a7a9b2; font-size: 11px; }
+.live-controls [disabled] { opacity: .55; }
 .player-empty { flex: 1 1 auto; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 220px; color: #888b95; }
 .player-empty p { margin: 12px 0 0; font-size: 13px; }
 .play-mark { display: grid; place-items: center; width: 54px; height: 54px; padding-left: 4px; border: 1px solid #ffffff22; border-radius: 50%; color: #a8abb4; font-size: 18px; }
@@ -132,6 +136,8 @@ button, input { font: inherit; }
   .category-tree-children { max-height: 12vh; overflow: auto; }
   .player-pane { min-height: 320px; padding: 14px; }
   #video-player { max-height: 55vh; }
+  .live-controls { flex-wrap: wrap; }
+  .live-controls input { order: 3; flex-basis: 100%; }
   #connection-form, #playback-settings-form { grid-template-columns: 1fr; }
   .form-footer { align-items: flex-start; flex-direction: column; }
 }

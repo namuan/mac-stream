@@ -13,6 +13,12 @@ let lastPlaybackDiagnosticAt = 0;
 let lastPlaybackStats = {};
 let playbackRecovery = { attempts: 0, timer: null, generation: 0 };
 let playbackStallTimer = null;
+let liveBufferTimer = null;
+let liveBufferInfo = null;
+let liveSourceOffset = null;
+let liveSourceStartedAt = 0;
+let livePausedAt = null;
+let liveSourceSwitching = false;
 let adaptiveStashInitialSize = 1024 * 1024;
 const playbackRecoveryDelays = [1000, 2000, 4000];
 const minimumStashInitialSize = 512 * 1024;
@@ -40,6 +46,7 @@ const elements = {
   closeConnection: document.querySelector("#close-connection"),
   connectionHint: document.querySelector("#connection-hint"),
   maxConnections: document.querySelector("#max-connections"),
+  liveBufferMb: document.querySelector("#live-buffer-mb"),
   playerPanel: document.querySelector("#player-panel"),
   playerEmpty: document.querySelector("#player-empty"),
   player: document.querySelector("#video-player"),
@@ -49,7 +56,12 @@ const elements = {
   closePlayer: document.querySelector("#close-player"),
   startRecording: document.querySelector("#start-recording"),
   stopRecording: document.querySelector("#stop-recording"),
-  recordingStatus: document.querySelector("#recording-status")
+  recordingStatus: document.querySelector("#recording-status"),
+  liveControls: document.querySelector("#live-controls"),
+  livePause: document.querySelector("#live-pause"),
+  liveSeek: document.querySelector("#live-seek"),
+  liveBufferStatus: document.querySelector("#live-buffer-status"),
+  liveGo: document.querySelector("#live-go")
 };
 
 async function api(path, options = {}) {
@@ -653,6 +665,117 @@ function trackRecentlyPlayed(item) {
   }).catch(error => showStatus(error.message, true));
 }
 
+function isLiveItem(item) {
+  return Boolean(item && (item.category?.includes("|") || /^▼{3}\s.+\s▼{3}$/.test(item.category || "")));
+}
+
+function formatBufferTime(seconds) {
+  const total = Math.max(0, Math.floor(seconds));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor(total % 3600 / 60);
+  const remainder = total % 60;
+  return hours ? `${hours}:${String(minutes).padStart(2, "0")}:${String(remainder).padStart(2, "0")}` : `${minutes}:${String(remainder).padStart(2, "0")}`;
+}
+
+function livePlaybackPosition() {
+  if (livePausedAt !== null) return livePausedAt;
+  if (liveSourceOffset === null) return Math.max(liveBufferInfo?.oldestOffset || 0, (liveBufferInfo?.liveOffset || 0) - 3);
+  return Math.min(liveBufferInfo?.liveOffset ?? Infinity, liveSourceOffset + (performance.now() - liveSourceStartedAt) / 1000);
+}
+
+function renderLiveBuffer() {
+  if (!liveBufferInfo?.ready) {
+    elements.liveSeek.disabled = true;
+    elements.liveGo.disabled = true;
+    elements.liveBufferStatus.textContent = "Buffering Live TV…";
+    return;
+  }
+  const oldest = liveBufferInfo.oldestOffset;
+  const live = liveBufferInfo.liveOffset;
+  const duration = Math.max(0, Math.ceil(live - oldest));
+  const position = livePausedAt ?? livePlaybackPosition();
+  elements.liveSeek.min = "0";
+  elements.liveSeek.max = String(duration);
+  elements.liveSeek.disabled = duration < 1;
+  elements.liveGo.disabled = false;
+  if (document.activeElement !== elements.liveSeek) elements.liveSeek.value = String(Math.max(0, Math.min(duration, Math.round(position - oldest))));
+  elements.livePause.textContent = livePausedAt === null ? "Pause" : "Resume";
+  const behind = Math.max(0, live - position);
+  elements.liveBufferStatus.textContent = livePausedAt === null
+    ? `${formatBufferTime(duration)} buffered${behind > 4 ? ` · ${formatBufferTime(behind)} behind live` : ""}`
+    : `Paused · ${formatBufferTime(behind)} behind live`;
+}
+
+async function pollLiveBuffer(generation, sessionId) {
+  if (generation !== playbackGeneration || playbackSessionId !== sessionId || !elements.liveControls || elements.liveControls.hidden) return;
+  try {
+    liveBufferInfo = await api(`/api/live-buffer/${state.selectedId}?sessionId=${encodeURIComponent(sessionId)}`);
+    if (generation !== playbackGeneration || playbackSessionId !== sessionId) return;
+    if (liveSourceOffset === null && liveBufferInfo.ready) {
+      liveSourceOffset = Math.max(liveBufferInfo.oldestOffset, liveBufferInfo.liveOffset - 3);
+      liveSourceStartedAt = performance.now();
+    }
+    renderLiveBuffer();
+  } catch (error) {
+    if (generation === playbackGeneration && playbackSessionId === sessionId) elements.liveBufferStatus.textContent = error.message;
+  }
+  if (generation === playbackGeneration && playbackSessionId === sessionId) liveBufferTimer = setTimeout(() => pollLiveBuffer(generation, sessionId), 1500);
+}
+
+function createMpegTsPlayer(url, item, generation) {
+  mpegtsPlayer = window.mpegts.createPlayer(
+    { type: "mpegts", isLive: true, url },
+    {
+      enableWorker: true,
+      enableStashBuffer: true,
+      stashInitialSize: adaptiveStashInitialSize,
+      liveBufferLatencyChasing: true,
+      liveBufferLatencyMaxLatency: 5,
+      liveBufferLatencyMinRemain: 2
+    }
+  );
+  mpegtsPlayer.on(window.mpegts.Events.ERROR, (type, detail) => {
+    if (generation !== playbackGeneration || state.selectedId !== item.id) return;
+    const failureType = `${type || ""} ${detail || ""}`;
+    const networkFailure = /(network|timeout|http|loader|fetch|ioerror)/i.test(failureType);
+    const message = networkFailure
+      ? "The connection to the stream was interrupted."
+      : "The stream format or codec is unsupported by this browser.";
+    handlePlaybackFailure(networkFailure ? "network" : "codec", message, generation);
+  });
+  mpegtsPlayer.on(window.mpegts.Events.STATISTICS_INFO, stats => {
+    lastPlaybackStats = stats;
+    reportPlaybackDiagnostics(stats);
+  });
+  mpegtsPlayer.attachMediaElement(elements.player);
+  mpegtsPlayer.load();
+  mpegtsPlayer.play().catch(() => {
+    if (generation === playbackGeneration) elements.playerMessage.textContent = "Stream connected, but playback did not start. Press Play in the controls.";
+  });
+}
+
+function startBufferedPlayback(offset = null) {
+  const item = state.selectedItem;
+  const sessionId = playbackSessionId;
+  const generation = playbackGeneration;
+  if (!item || !sessionId || !isLiveItem(item)) return;
+  liveSourceSwitching = true;
+  if (mpegtsPlayer) {
+    mpegtsPlayer.pause();
+    mpegtsPlayer.unload();
+    mpegtsPlayer.detachMediaElement();
+    mpegtsPlayer.destroy();
+    mpegtsPlayer = null;
+  }
+  setTimeout(() => { liveSourceSwitching = false; }, 250);
+  const source = new URL(`/api/live-buffer/${item.id}/stream`, window.location.href);
+  source.searchParams.set("sessionId", sessionId);
+  if (offset !== null) source.searchParams.set("offset", String(Math.max(0, offset)));
+  liveSourceOffset = offset;
+  liveSourceStartedAt = performance.now();
+  createMpegTsPlayer(`${source.pathname}${source.search}`, item, generation);
+}
+
 async function playItem(item, trackRecent = true, randomAttempt = false, recoveryAttempt = false) {
   if (["starting", "recording", "stopping"].includes(recordingInfo.status)) {
     showStatus("Stop the recording before changing playback.", true);
@@ -709,36 +832,11 @@ async function playItem(item, trackRecent = true, randomAttempt = false, recover
     const streamUrl = new URL(`/api/stream/${item.id}`, window.location.href);
     streamUrl.searchParams.set("sessionId", session.sessionId);
     if (item.streamType === "mpegts") {
-      mpegtsPlayer = window.mpegts.createPlayer(
-        { type: "mpegts", isLive: true, url: streamUrl.href },
-        {
-          enableWorker: true,
-          enableStashBuffer: true,
-          stashInitialSize: adaptiveStashInitialSize,
-          liveBufferLatencyChasing: true,
-          liveBufferLatencyMaxLatency: 5,
-          liveBufferLatencyMinRemain: 2
-        }
-      );
-      mpegtsPlayer.on(window.mpegts.Events.ERROR, (type, detail) => {
-        if (generation !== playbackGeneration || state.selectedId !== item.id) return;
-        const failureType = `${type || ""} ${detail || ""}`;
-        const networkFailure = /(network|timeout|http|loader|fetch|ioerror)/i.test(failureType);
-        const message = networkFailure
-          ? "The connection to the stream was interrupted."
-          : "The stream format or codec is unsupported by this browser.";
-        handlePlaybackFailure(networkFailure ? "network" : "codec", message, generation);
-      });
-      mpegtsPlayer.on(window.mpegts.Events.STATISTICS_INFO, stats => {
-        lastPlaybackStats = stats;
-        reportPlaybackDiagnostics(stats);
-      });
-      mpegtsPlayer.attachMediaElement(elements.player);
-      mpegtsPlayer.load();
-      mpegtsPlayer.play().catch(() => {
-        if (generation === playbackGeneration) elements.playerMessage.textContent = "Stream connected, but playback did not start. Press Play in the controls.";
-      });
+      createMpegTsPlayer(streamUrl.href, item, generation);
+      elements.liveControls.hidden = !isLiveItem(item);
+      if (isLiveItem(item)) void pollLiveBuffer(generation, session.sessionId);
     } else {
+      elements.liveControls.hidden = true;
       elements.player.src = `${streamUrl.pathname}${streamUrl.search}`;
       elements.player.load();
       elements.player.play().catch(() => {
@@ -753,6 +851,12 @@ async function playItem(item, trackRecent = true, randomAttempt = false, recover
 
 function stopPlayer() {
   cancelPlaybackStallTimer();
+  clearTimeout(liveBufferTimer);
+  liveBufferTimer = null;
+  liveBufferInfo = null;
+  liveSourceOffset = null;
+  livePausedAt = null;
+  elements.liveControls.hidden = true;
   elements.player.pause();
   if (mpegtsPlayer) {
     mpegtsPlayer.pause();
@@ -859,6 +963,7 @@ async function loadState() {
     state.configured = result.configured;
     state.maxConnections = result.maxConnections || 1;
     elements.maxConnections.value = String(state.maxConnections);
+    elements.liveBufferMb.value = String(result.liveBufferMb || 256);
     state.categories = result.categories;
     state.favorites = result.favorites;
     state.recentlyPlayed = Array.isArray(result.recentlyPlayed) ? result.recentlyPlayed : [];
@@ -969,6 +1074,30 @@ elements.closeConnection.addEventListener("click", () => {
 });
 elements.more.addEventListener("click", () => loadPage(true));
 elements.closePlayer.addEventListener("click", closePlayer);
+elements.livePause.addEventListener("click", () => {
+  if (livePausedAt === null) {
+    livePausedAt = livePlaybackPosition();
+    elements.player.pause();
+  } else {
+    const offset = livePausedAt;
+    livePausedAt = null;
+    startBufferedPlayback(offset);
+  }
+  renderLiveBuffer();
+});
+elements.liveGo.addEventListener("click", () => {
+  livePausedAt = null;
+  startBufferedPlayback();
+  renderLiveBuffer();
+});
+elements.liveSeek.addEventListener("change", () => {
+  if (!liveBufferInfo?.ready) return;
+  const offset = liveBufferInfo.oldestOffset + Number(elements.liveSeek.value);
+  const edge = liveBufferInfo.liveOffset - 3;
+  livePausedAt = null;
+  startBufferedPlayback(offset >= edge ? null : offset);
+  renderLiveBuffer();
+});
 elements.startRecording.addEventListener("click", beginRecording);
 elements.stopRecording.addEventListener("click", endRecording);
 window.addEventListener("pagehide", () => {
@@ -1026,6 +1155,17 @@ for (const [index, handle] of [...document.querySelectorAll(".resize-handle")].e
   });
 }
 
+elements.player.addEventListener("pause", () => {
+  if (liveSourceSwitching || elements.liveControls.hidden || livePausedAt !== null || !isLiveItem(state.selectedItem)) return;
+  livePausedAt = livePlaybackPosition();
+  renderLiveBuffer();
+});
+elements.player.addEventListener("play", () => {
+  if (liveSourceSwitching || elements.liveControls.hidden || livePausedAt === null || !isLiveItem(state.selectedItem)) return;
+  const offset = livePausedAt;
+  livePausedAt = null;
+  startBufferedPlayback(offset);
+});
 elements.player.addEventListener("error", () => {
   if (elements.player.hidden || !playbackSessionId) return;
   const source = elements.player.currentSrc || elements.player.src;
@@ -1047,9 +1187,10 @@ elements.playbackSettingsForm.addEventListener("submit", async event => {
   submit.disabled = true;
   try {
     const maxConnections = Number(elements.maxConnections.value);
-    await api("/api/settings", { method: "PUT", body: JSON.stringify({ maxConnections }) });
+    const liveBufferMb = Number(elements.liveBufferMb.value);
+    await api("/api/settings", { method: "PUT", body: JSON.stringify({ maxConnections, liveBufferMb }) });
     state.maxConnections = maxConnections;
-    showStatus("Playback settings saved.");
+    showStatus("Playback settings saved. The new rewind budget applies to future streams.");
   } catch (error) {
     showStatus(error.message, true);
   } finally {

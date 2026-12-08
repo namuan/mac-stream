@@ -1,6 +1,6 @@
 # Upcoming features
 
-Ten proposed features, ordered to build the playback foundation before richer viewing experiences. Features 1 and 2 are implemented; features 3–10 remain planned.
+Ten proposed features, ordered to build the playback foundation before richer viewing experiences. Features 1–3 are implemented; features 4–10 remain planned.
 
 ## 1. Connection-aware playback engine — implemented
 
@@ -16,11 +16,11 @@ Ten proposed features, ordered to build the playback foundation before richer vi
 - **Acceptance:** Simulated jitter and outages produce bounded recovery attempts; manual channel selection cancels recovery; unsupported codecs do not cause endless reconnects; recording remains attached or reports a clear failure.
 - **Dependencies:** Feature 1.
 
-## 3. Live pause and rewind
+## 3. Live pause and rewind — implemented
 
 - **Outcome:** Pause Live TV, replay recent moments, and return to the live edge.
-- **Approach:** Segment one upstream live feed into a rolling local buffer. Serve playback and recording from that feed, expose the available rewind window, and expire old segments under a configurable disk budget.
-- **Acceptance:** Pause, rewind, and Go Live work without a second provider connection; old segments expire safely; channel changes and shutdown release the buffer; recording survives playback seeks.
+- **Approach:** Feed the existing shared MPEG-TS connection through a bounded rolling disk buffer. Playback and recording continue to share that provider connection; local buffer playback can seek without reopening it. Expose the available rewind window and configure its 64 MB–1 GB budget in playback settings.
+- **Acceptance:** Pause, rewind, and Go Live reuse the active playback session; circular writes expire old bytes within the configured budget; channel changes and shutdown release the owner-only buffer; recording remains attached to the upstream feed during local seeks.
 - **Dependencies:** Features 1 and 2.
 
 ## 4. Electronic program guide

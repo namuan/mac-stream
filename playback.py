@@ -1,5 +1,6 @@
 import hashlib
 import os
+import tempfile
 import threading
 import time
 from collections import deque
@@ -8,6 +9,135 @@ from pathlib import Path
 
 class PlaybackCancelled(Exception):
     pass
+
+
+class LiveBufferExpired(Exception):
+    pass
+
+
+class LiveBuffer:
+    def __init__(self, directory, max_bytes):
+        if max_bytes < 188:
+            raise ValueError("live buffer must fit at least one transport packet")
+        self.directory = Path(directory)
+        self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.directory.chmod(0o700)
+        descriptor, path = tempfile.mkstemp(prefix="live-", suffix=".ts", dir=self.directory)
+        os.fchmod(descriptor, 0o600)
+        self.descriptor = descriptor
+        self.path = Path(path)
+        self.max_bytes = max_bytes
+        self.condition = threading.Condition()
+        self.entries = deque()
+        self.total_bytes = 0
+        self.started_at = time.monotonic()
+        self.last_timestamp = self.started_at
+        self.closed = False
+
+    def append(self, chunk):
+        if not chunk:
+            return
+        timestamp = time.monotonic()
+        with self.condition:
+            if self.closed:
+                return
+            if len(chunk) > self.max_bytes:
+                skipped = len(chunk) - self.max_bytes
+                chunk = chunk[skipped:]
+                self.total_bytes += skipped
+            start = self.total_bytes
+            end = start + len(chunk)
+            offset = start % self.max_bytes
+            first = min(len(chunk), self.max_bytes - offset)
+            self._write(offset, chunk[:first])
+            if first < len(chunk):
+                self._write(0, chunk[first:])
+            self.entries.append((start, end, self.last_timestamp, timestamp))
+            self.total_bytes = end
+            self.last_timestamp = timestamp
+            oldest = max(0, self.total_bytes - self.max_bytes)
+            while self.entries and self.entries[0][1] <= oldest:
+                self.entries.popleft()
+            if self.entries and self.entries[0][0] < oldest:
+                entry_start, entry_end, time_start, time_end = self.entries[0]
+                fraction = (oldest - entry_start) / max(1, entry_end - entry_start)
+                self.entries[0] = (oldest, entry_end, time_start + (time_end - time_start) * fraction, time_end)
+            self.condition.notify_all()
+
+    def status(self):
+        with self.condition:
+            if not self.entries:
+                return {"ready": False, "oldestOffset": 0, "liveOffset": 0, "availableSeconds": 0, "closed": self.closed}
+            oldest_offset = max(0, self.entries[0][2] - self.started_at)
+            live_offset = max(oldest_offset, self.entries[-1][3] - self.started_at)
+            return {
+                "ready": True,
+                "oldestOffset": oldest_offset,
+                "liveOffset": live_offset,
+                "availableSeconds": max(0, live_offset - oldest_offset),
+                "closed": self.closed,
+            }
+
+    def read_from(self, offset_seconds=None, live_latency=3, chunk_size=64 * 1024):
+        with self.condition:
+            while not self.entries and not self.closed:
+                self.condition.wait()
+            if not self.entries:
+                return
+            if offset_seconds is None:
+                offset_seconds = max(0, self.entries[-1][3] - self.started_at - live_latency)
+            target = self.started_at + max(0, offset_seconds)
+            target = min(target, self.entries[-1][3])
+            start = self.entries[0][0]
+            for entry_start, entry_end, time_start, time_end in self.entries:
+                if time_end >= target:
+                    start = entry_start
+                    if time_end > time_start:
+                        start += int((entry_end - entry_start) * max(0, min(1, (target - time_start) / (time_end - time_start))))
+                    break
+            position = start + ((-start) % 188)
+        while True:
+            with self.condition:
+                while position >= self.total_bytes and not self.closed:
+                    self.condition.wait()
+                oldest = max(0, self.total_bytes - self.max_bytes)
+                if position < oldest:
+                    raise LiveBufferExpired
+                if position >= self.total_bytes and self.closed:
+                    return
+                available = self.total_bytes - position
+                offset = position % self.max_bytes
+                length = min(chunk_size, available, self.max_bytes - offset)
+                chunk = os.pread(self.descriptor, length, offset)
+                if not chunk:
+                    if self.closed:
+                        return
+                    self.condition.wait(0.1)
+                    continue
+                position += len(chunk)
+            yield chunk
+
+    def close(self):
+        with self.condition:
+            self.closed = True
+            self.condition.notify_all()
+
+    def dispose(self):
+        self.close()
+        try:
+            os.close(self.descriptor)
+        except OSError:
+            pass
+        self.path.unlink(missing_ok=True)
+
+    def _write(self, offset, chunk):
+        written = 0
+        view = memoryview(chunk)
+        while written < len(view):
+            count = os.pwrite(self.descriptor, view[written:], offset + written)
+            if count <= 0:
+                raise OSError("live buffer write made no progress")
+            written += count
 
 
 class Once:
@@ -32,6 +162,7 @@ class PlaybackSession:
         self.cancelled = threading.Event()
         self.lock = threading.RLock()
         self.upstreams = set()
+        self.cleanups = []
         self.created_at = time.monotonic()
 
     def open_upstream(self, opener):
@@ -42,6 +173,13 @@ class PlaybackSession:
             self.upstreams.add(upstream)
             return upstream
 
+    def add_cleanup(self, callback):
+        with self.lock:
+            if self.cancelled.is_set():
+                callback()
+            else:
+                self.cleanups.append(callback)
+
     def close_upstream(self, upstream):
         with self.lock:
             self.upstreams.discard(upstream)
@@ -51,9 +189,13 @@ class PlaybackSession:
         self.cancelled.set()
         with self.lock:
             upstreams = tuple(self.upstreams)
+            cleanups = tuple(self.cleanups)
             self.upstreams.clear()
+            self.cleanups.clear()
         for upstream in upstreams:
             upstream.close()
+        for cleanup in cleanups:
+            cleanup()
 
 
 class PlaybackSessionManager:

@@ -14,6 +14,7 @@ class Element extends EventTarget {
   buffered = { length: 0 };
   value = "";
   currentTime = 0;
+  hidden = false;
   get childElementCount() { return this.children.length; }
   setAttribute() {}
   scrollIntoView() {}
@@ -38,7 +39,7 @@ const item = (id, name) => ({ id, name, favoriteKey: name, category: "Test", str
 const unavailable = item(1, "unavailable");
 const available = item(2, "available");
 
-async function setup(picks) {
+async function setup(picks, enableMpegts = false) {
   const elements = new Map();
   const element = selector => {
     if (!elements.has(selector)) elements.set(selector, new Element());
@@ -48,6 +49,7 @@ async function setup(picks) {
   const exclusions = [];
   const sessions = [];
   const deletedSessions = [];
+  const playerConfigs = [];
   const timers = new Map();
   const timerDelays = new Map();
   let timerId = 0;
@@ -61,7 +63,22 @@ async function setup(picks) {
       createDocumentFragment: () => Object.assign(new Element(), { fragment: true })
     },
     URL, URLSearchParams,
-    window: { crypto: { randomUUID: () => "client-id" }, location: { href: "http://localhost/" }, addEventListener() {} },
+    window: {
+      crypto: { randomUUID: () => "client-id" },
+      location: { href: "http://localhost/" },
+      addEventListener() {},
+      ...(enableMpegts ? {
+        mpegts: {
+          Events: { ERROR: "error", STATISTICS_INFO: "statistics" },
+          isSupported: () => true,
+          createPlayer: config => {
+            playerConfigs.push(config);
+            return { on() {}, attachMediaElement() {}, load() {}, play: () => Promise.resolve(), pause() {}, unload() {}, detachMediaElement() {}, destroy() {} };
+          }
+        }
+      } : {})
+    },
+    performance: { now: () => Date.now() },
     setTimeout: (callback, delay = 0) => {
       const id = ++timerId;
       timers.set(id, callback);
@@ -72,6 +89,7 @@ async function setup(picks) {
     fetch: async (url, { method, body }) => {
       if (url === "/api/state") return response({ configured: true, hasCache: true, categories: [], favorites: [] });
       if (url === "/api/recording") return response({ status: "idle" });
+      if (url.startsWith("/api/live-buffer/")) return response({ ready: true, oldestOffset: 0, liveOffset: 30, availableSeconds: 30, closed: false });
       if (url.startsWith("/api/items?")) {
         if (itemLoad) await itemLoad;
         return response({ total: 1, items: [available] });
@@ -95,7 +113,7 @@ async function setup(picks) {
   await flush();
 
   return {
-    saved, exclusions, sessions, deletedSessions, timers, timerDelays,
+    saved, exclusions, sessions, deletedSessions, playerConfigs, timers, timerDelays,
     status: element("#status"),
     fail: code => {
       element("#video-player").error = { code };
@@ -115,6 +133,14 @@ async function setup(picks) {
       return () => { itemLoad = null; release(); };
     },
     player: element("#video-player"),
+    livePause: element("#live-pause"),
+    liveGo: element("#live-go"),
+    liveSeek: element("#live-seek"),
+    liveStatus: element("#live-buffer-status"),
+    play: item => {
+      context.testItem = item;
+      return vm.runInContext("playItem(testItem, false)", context);
+    },
     startRandom: () => element("#random-channel-button").dispatchEvent(new Event("click")),
     close: () => element("#close-player").dispatchEvent(new Event("click")),
     playManually: () => element("#grid").querySelector(".channel-play").dispatchEvent(new Event("click")),
@@ -258,6 +284,31 @@ test("network failures during recording preserve the active playback session", a
   ui.fail(2);
   assert.match(ui.status.textContent, /during recording/i);
   assert.equal(ui.timers.size, 0);
+  assert.deepEqual(ui.deletedSessions, []);
+});
+
+test("Live TV pause, rewind, resume, and Go Live reuse the active playback session", async () => {
+  const ui = await setup([], true);
+  await ui.play({ ...available, category: "Sports|Football", streamType: "mpegts" });
+  await flush();
+  assert.match(ui.liveStatus.textContent, /0:30 buffered/);
+  assert.equal(ui.playerConfigs.length, 1);
+
+  ui.livePause.dispatchEvent(new Event("click"));
+  assert.equal(ui.livePause.textContent, "Resume");
+  assert.equal(ui.playerConfigs.length, 1);
+
+  ui.livePause.dispatchEvent(new Event("click"));
+  assert.equal(ui.livePause.textContent, "Pause");
+  assert.match(ui.playerConfigs[1].url, /\/api\/live-buffer\/2\/stream\?sessionId=session-1&offset=27/);
+
+  ui.liveSeek.value = "5";
+  ui.liveSeek.dispatchEvent(new Event("change"));
+  assert.match(ui.playerConfigs[2].url, /offset=5/);
+
+  ui.liveGo.dispatchEvent(new Event("click"));
+  assert.doesNotMatch(ui.playerConfigs[3].url, /offset=/);
+  assert.equal(ui.sessions.length, 1);
   assert.deepEqual(ui.deletedSessions, []);
 });
 
