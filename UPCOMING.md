@@ -1,6 +1,6 @@
 # Upcoming features
 
-Ten proposed features, ordered to build the playback foundation before richer viewing experiences. Feature 1 is implemented in the current worktree; features 2–10 remain planned.
+Ten proposed features, ordered to build the playback foundation before richer viewing experiences. Features 1 and 2 are implemented; features 3–10 remain planned.
 
 ## 1. Connection-aware playback engine — implemented
 
@@ -9,7 +9,7 @@ Ten proposed features, ordered to build the playback foundation before richer vi
 - **Acceptance:** Browser range requests do not produce duplicate-connection 409s; canceled requests never open stale streams; active upstream connections stay within the configured limit; cache eviction respects disk limits and active readers.
 - **Dependencies:** None; this extends the existing queue rather than adding a second connection controller.
 
-## 2. Adaptive playback and recovery
+## 2. Adaptive playback and recovery — implemented
 
 - **Outcome:** Reduce stuttering and recover from transient failures without unnecessary channel changes.
 - **Approach:** Use existing transfer and buffer diagnostics to tune buffering within limits. Add bounded reconnects with backoff, distinguish network failures from codec failures, and show actionable playback status. Integrate the existing random-channel retry flow with session cancellation.

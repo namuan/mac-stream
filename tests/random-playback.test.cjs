@@ -47,11 +47,13 @@ async function setup(picks) {
   const saved = [];
   const exclusions = [];
   const sessions = [];
+  const deletedSessions = [];
   const timers = new Map();
+  const timerDelays = new Map();
   let timerId = 0;
   let itemLoad = null;
   const response = (data, ok = true) => ({ ok, text: async () => JSON.stringify(data) });
-  vm.runInNewContext(app, {
+  const context = vm.createContext({
     document: {
       querySelector: element,
       querySelectorAll: () => [],
@@ -60,8 +62,13 @@ async function setup(picks) {
     },
     URL, URLSearchParams,
     window: { crypto: { randomUUID: () => "client-id" }, location: { href: "http://localhost/" }, addEventListener() {} },
-    setTimeout: callback => { timers.set(++timerId, callback); return timerId; },
-    clearTimeout: id => timers.delete(id),
+    setTimeout: (callback, delay = 0) => {
+      const id = ++timerId;
+      timers.set(id, callback);
+      timerDelays.set(id, delay);
+      return id;
+    },
+    clearTimeout: id => { timers.delete(id); timerDelays.delete(id); },
     fetch: async (url, { method, body }) => {
       if (url === "/api/state") return response({ configured: true, hasCache: true, categories: [], favorites: [] });
       if (url === "/api/recording") return response({ status: "idle" });
@@ -79,14 +86,29 @@ async function setup(picks) {
         sessions.push(sessionId);
         return response({ sessionId });
       }
+      if (url.startsWith("/api/playback-sessions/") && method === "DELETE") deletedSessions.push(url.split("/").pop());
       if (url.startsWith("/api/recently-played/") && method === "POST") saved.push(url.split("/").pop());
       return response({});
     }
-  }, { filename: "app.js" });
+  });
+  vm.runInContext(app, context, { filename: "app.js" });
   await flush();
 
   return {
-    saved, exclusions, sessions, timers,
+    saved, exclusions, sessions, deletedSessions, timers, timerDelays,
+    status: element("#status"),
+    fail: code => {
+      element("#video-player").error = { code };
+      element("#video-player").dispatchEvent(new Event("error"));
+    },
+    setRecordingStatus: status => vm.runInContext(`recordingInfo.status = ${JSON.stringify(status)}`, context),
+    adaptiveStashSize: () => vm.runInContext("adaptiveStashInitialSize", context),
+    runNextTimer: () => {
+      const [id, callback] = timers.entries().next().value;
+      timers.delete(id);
+      timerDelays.delete(id);
+      callback();
+    },
     pauseItemLoad: () => {
       let release;
       itemLoad = new Promise(resolve => { release = resolve; });
@@ -96,7 +118,8 @@ async function setup(picks) {
     startRandom: () => element("#random-channel-button").dispatchEvent(new Event("click")),
     close: () => element("#close-player").dispatchEvent(new Event("click")),
     playManually: () => element("#grid").querySelector(".channel-play").dispatchEvent(new Event("click")),
-    recentOptions: () => element("#recent-channel").children.slice(1).map(option => option.value)
+    recentOptions: () => element("#recent-channel").children.slice(1).map(option => option.value),
+    bufferEvent: event => element("#video-player").dispatchEvent(new Event(event))
   };
 }
 
@@ -172,4 +195,77 @@ test("a previous stream's playing event does not count while the same random cha
   ui.player.dispatchEvent(new Event("playing"));
   await flush();
   assert.deepEqual(ui.saved, ["available", "available"]);
+});
+
+test("network recovery uses bounded exponential backoff", async () => {
+  const ui = await setup([]);
+  ui.playManually();
+  await flush();
+
+  for (const [index, delay] of [1000, 2000, 4000].entries()) {
+    ui.fail(2);
+    assert.match(ui.status.textContent, new RegExp(`attempt ${index + 1}/3`));
+    assert.equal(ui.timerDelays.values().next().value, delay);
+    ui.runNextTimer();
+    await flush();
+    assert.equal(ui.sessions.length, index + 2);
+  }
+
+  ui.fail(2);
+  assert.match(ui.status.textContent, /after 3 retries/);
+  assert.equal(ui.timers.size, 0);
+  assert.equal(ui.sessions.length, 4);
+});
+
+test("duplicate network errors schedule only one reconnect", async () => {
+  const ui = await setup([]);
+  ui.playManually();
+  await flush();
+  ui.fail(2);
+  ui.fail(2);
+  assert.equal(ui.timers.size, 1);
+  assert.match(ui.status.textContent, /attempt 1\/3/);
+});
+
+test("manual channel selection cancels a pending reconnect", async () => {
+  const ui = await setup([]);
+  ui.playManually();
+  await flush();
+  ui.fail(2);
+  assert.equal(ui.timers.size, 1);
+
+  ui.playManually();
+  await flush();
+  assert.equal(ui.timers.size, 0);
+  assert.equal(ui.sessions.length, 2);
+});
+
+test("unsupported codecs are not retried", async () => {
+  const ui = await setup([]);
+  ui.playManually();
+  await flush();
+  ui.fail(3);
+  assert.match(ui.status.textContent, /codec/i);
+  assert.equal(ui.timers.size, 0);
+  assert.deepEqual(ui.deletedSessions, ["session-1"]);
+});
+
+test("network failures during recording preserve the active playback session", async () => {
+  const ui = await setup([]);
+  ui.playManually();
+  await flush();
+  ui.setRecordingStatus("recording");
+  ui.fail(2);
+  assert.match(ui.status.textContent, /during recording/i);
+  assert.equal(ui.timers.size, 0);
+  assert.deepEqual(ui.deletedSessions, []);
+});
+
+test("low-buffer events increase stash size only up to its configured limit", async () => {
+  const ui = await setup([]);
+  ui.playManually();
+  await flush();
+  for (let index = 0; index < 10; index += 1) ui.bufferEvent("waiting");
+  assert.equal(ui.adaptiveStashSize(), 2 * 1024 * 1024);
+  assert.equal(ui.timerDelays.values().next().value, 15000);
 });

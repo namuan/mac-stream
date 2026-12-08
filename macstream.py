@@ -945,7 +945,7 @@ def playback_diagnostics():
     if not isinstance(data, dict) or type(data.get("itemId")) is not int:
         return json_error("Invalid playback diagnostics.", 400)
     event = data.get("event", "stats")
-    if event not in {"stats", "waiting", "stalled", "playing", "error"}:
+    if event not in {"stats", "waiting", "stalled", "playing", "error", "network_error", "reconnecting", "recovered", "recovery_failed", "codec_error", "recording_interrupted"}:
         return json_error("Invalid playback event.", 400)
     numeric_fields = ("speedKibS", "bufferedSeconds", "decodedFrames", "droppedFrames", "readyState", "networkState")
     values = {}

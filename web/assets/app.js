@@ -11,6 +11,12 @@ let randomPlayback = { active: false, triedIds: new Set(), currentId: null, time
 let randomPlaybackGeneration = 0;
 let lastPlaybackDiagnosticAt = 0;
 let lastPlaybackStats = {};
+let playbackRecovery = { attempts: 0, timer: null, generation: 0 };
+let playbackStallTimer = null;
+let adaptiveStashInitialSize = 1024 * 1024;
+const playbackRecoveryDelays = [1000, 2000, 4000];
+const minimumStashInitialSize = 512 * 1024;
+const maximumStashInitialSize = 2 * 1024 * 1024;
 const elements = {
   categories: document.querySelector("#categories"),
   grid: document.querySelector("#grid"),
@@ -439,22 +445,26 @@ async function endRecording() {
   }
 }
 
-function reportPlaybackDiagnostics(stats = lastPlaybackStats, event = "stats") {
-  if (!Number.isInteger(state.selectedId)) return;
-  const now = Date.now();
-  if (event === "stats" && now - lastPlaybackDiagnosticAt < 5000) return;
-  if (event === "stats") lastPlaybackDiagnosticAt = now;
+function currentBufferedSeconds() {
   let bufferedSeconds = 0;
   for (let index = 0; index < elements.player.buffered.length; index += 1) {
     const start = elements.player.buffered.start(index);
     const end = elements.player.buffered.end(index);
     if (end >= elements.player.currentTime) bufferedSeconds = Math.max(bufferedSeconds, end - Math.max(start, elements.player.currentTime));
   }
+  return bufferedSeconds;
+}
+
+function reportPlaybackDiagnostics(stats = lastPlaybackStats, event = "stats") {
+  if (!Number.isInteger(state.selectedId)) return;
+  const now = Date.now();
+  if (event === "stats" && now - lastPlaybackDiagnosticAt < 5000) return;
+  if (event === "stats") lastPlaybackDiagnosticAt = now;
   const payload = {
     itemId: state.selectedId,
     event,
     speedKibS: Number.isFinite(stats.speed) ? stats.speed : null,
-    bufferedSeconds,
+    bufferedSeconds: currentBufferedSeconds(),
     decodedFrames: Number.isFinite(stats.decodedFrames) ? stats.decodedFrames : null,
     droppedFrames: Number.isFinite(stats.droppedFrames) ? stats.droppedFrames : null,
     readyState: elements.player.readyState,
@@ -463,8 +473,100 @@ function reportPlaybackDiagnostics(stats = lastPlaybackStats, event = "stats") {
   api("/api/playback-diagnostics", { method: "POST", body: JSON.stringify(payload) }).catch(() => {});
 }
 
+function cancelPlaybackStallTimer() {
+  clearTimeout(playbackStallTimer);
+  playbackStallTimer = null;
+}
+
+function resetPlaybackRecovery() {
+  clearTimeout(playbackRecovery.timer);
+  cancelPlaybackStallTimer();
+  playbackRecovery = { attempts: 0, timer: null, generation: playbackGeneration };
+}
+
+function handlePlaybackSignal(event) {
+  if (elements.player.hidden || !Number.isInteger(state.selectedId)) return;
+  const bufferedSeconds = currentBufferedSeconds();
+  reportPlaybackDiagnostics(lastPlaybackStats, event);
+  if (event === "playing") {
+    cancelPlaybackStallTimer();
+    if (playbackRecovery.attempts) {
+      reportPlaybackDiagnostics(lastPlaybackStats, "recovered");
+      elements.playerMessage.textContent = "";
+      showStatus("");
+    }
+    if (bufferedSeconds >= 4 && Number.isFinite(lastPlaybackStats.speed) && lastPlaybackStats.speed > 1024) {
+      adaptiveStashInitialSize = Math.max(minimumStashInitialSize, adaptiveStashInitialSize - 256 * 1024);
+    }
+    resetPlaybackRecovery();
+    return;
+  }
+  if (bufferedSeconds < 1) {
+    const increment = Number.isFinite(lastPlaybackStats.speed) && lastPlaybackStats.speed < 512 ? 512 * 1024 : 256 * 1024;
+    adaptiveStashInitialSize = Math.min(maximumStashInitialSize, adaptiveStashInitialSize + increment);
+  }
+  if (playbackStallTimer || !Number.isInteger(state.selectedId)) return;
+  const generation = playbackGeneration;
+  playbackStallTimer = setTimeout(() => {
+    playbackStallTimer = null;
+    if (generation === playbackGeneration && !elements.player.paused && elements.player.readyState < 3) {
+      handlePlaybackFailure("network", "The stream stopped delivering video.", generation);
+    }
+  }, 15000);
+}
+
+function cancelPlaybackSession() {
+  const sessionId = playbackSessionId;
+  playbackSessionId = null;
+  stopPlayer();
+  if (sessionId) void api(`/api/playback-sessions/${sessionId}`, { method: "DELETE", body: JSON.stringify({ clientId: playbackClientId }) }).catch(() => {});
+}
+
+function handlePlaybackFailure(kind, message, generation = playbackGeneration) {
+  if (generation !== playbackGeneration || !Number.isInteger(state.selectedId)) return;
+  if (["starting", "recording", "stopping"].includes(recordingInfo.status)) {
+    const recordingMessage = "The stream was interrupted during recording. Stop recording to finalize the file; automatic reconnect is paused to protect the recording.";
+    elements.playerMessage.textContent = recordingMessage;
+    showStatus(recordingMessage, true);
+    reportPlaybackDiagnostics(lastPlaybackStats, "recording_interrupted");
+    return;
+  }
+  if (kind === "network") {
+    if (playbackRecovery.timer) return;
+    reportPlaybackDiagnostics(lastPlaybackStats, "network_error");
+    cancelPlaybackSession();
+    if (playbackRecovery.generation !== generation) playbackRecovery = { attempts: 0, timer: null, generation };
+    if (playbackRecovery.attempts >= playbackRecoveryDelays.length) {
+      const failure = `Connection could not be restored after ${playbackRecoveryDelays.length} retries. Try another channel.`;
+      elements.playerMessage.textContent = failure;
+      showStatus(failure, true);
+      reportPlaybackDiagnostics(lastPlaybackStats, "recovery_failed");
+      if (randomPlayback.active) retryRandomChannel();
+      return;
+    }
+    const delay = playbackRecoveryDelays[playbackRecovery.attempts];
+    playbackRecovery.attempts += 1;
+    elements.playerMessage.textContent = `Connection interrupted. Reconnecting in ${delay / 1000} s (attempt ${playbackRecovery.attempts}/${playbackRecoveryDelays.length}).`;
+    showStatus(elements.playerMessage.textContent);
+    reportPlaybackDiagnostics(lastPlaybackStats, "reconnecting");
+    playbackRecovery.timer = setTimeout(() => {
+      playbackRecovery.timer = null;
+      if (generation !== playbackGeneration || !state.selectedItem || ["starting", "recording", "stopping"].includes(recordingInfo.status)) return;
+      const retry = playItem(state.selectedItem, false, randomPlayback.active, true);
+      playbackRecovery.generation = playbackGeneration;
+      void retry;
+    }, delay);
+    return;
+  }
+  cancelPlaybackSession();
+  elements.playerMessage.textContent = message;
+  showStatus(message, true);
+  reportPlaybackDiagnostics(lastPlaybackStats, "codec_error");
+  if (randomPlayback.active) retryRandomChannel();
+}
+
 for (const event of ["waiting", "stalled", "playing"]) {
-  elements.player.addEventListener(event, () => reportPlaybackDiagnostics(lastPlaybackStats, event));
+  elements.player.addEventListener(event, () => handlePlaybackSignal(event));
 }
 
 elements.player.addEventListener("playing", () => {
@@ -487,6 +589,7 @@ function retryRandomChannel(generation = randomPlaybackGeneration) {
   if (generation !== randomPlaybackGeneration || !randomPlayback.active || randomPlayback.requesting || randomPlayback.currentId !== state.selectedId) return;
   randomPlayback.currentId = null;
   clearTimeout(randomPlayback.timer);
+  cancelPlaybackSession();
   elements.playerMessage.textContent = `${state.selectedItem?.name || "Channel"} is unavailable. Trying another random channel…`;
   showStatus(elements.playerMessage.textContent);
   void tryRandomChannel(generation);
@@ -550,7 +653,7 @@ function trackRecentlyPlayed(item) {
   }).catch(error => showStatus(error.message, true));
 }
 
-async function playItem(item, trackRecent = true, randomAttempt = false) {
+async function playItem(item, trackRecent = true, randomAttempt = false, recoveryAttempt = false) {
   if (["starting", "recording", "stopping"].includes(recordingInfo.status)) {
     showStatus("Stop the recording before changing playback.", true);
     return;
@@ -559,8 +662,10 @@ async function playItem(item, trackRecent = true, randomAttempt = false) {
     showStatus("This playlist entry does not have a stream URL.", true);
     return;
   }
+  if (!recoveryAttempt) resetPlaybackRecovery();
   if (!randomAttempt) finishRandomPlayback();
   const generation = ++playbackGeneration;
+  playbackRecovery.generation = generation;
   state.selectedId = item.id;
   state.selectedItem = item;
   if (trackRecent) trackRecentlyPlayed(item);
@@ -609,17 +714,20 @@ async function playItem(item, trackRecent = true, randomAttempt = false) {
         {
           enableWorker: true,
           enableStashBuffer: true,
-          stashInitialSize: 1024 * 1024,
+          stashInitialSize: adaptiveStashInitialSize,
           liveBufferLatencyChasing: true,
           liveBufferLatencyMaxLatency: 5,
           liveBufferLatencyMinRemain: 2
         }
       );
-      mpegtsPlayer.on(window.mpegts.Events.ERROR, () => {
+      mpegtsPlayer.on(window.mpegts.Events.ERROR, (type, detail) => {
         if (generation !== playbackGeneration || state.selectedId !== item.id) return;
-        elements.playerMessage.textContent = "The stream could not be decoded. It may be unavailable or use an unsupported video codec.";
-        reportPlaybackDiagnostics(lastPlaybackStats, "error");
-        retryRandomChannel();
+        const failureType = `${type || ""} ${detail || ""}`;
+        const networkFailure = /(network|timeout|http|loader|fetch|ioerror)/i.test(failureType);
+        const message = networkFailure
+          ? "The connection to the stream was interrupted."
+          : "The stream format or codec is unsupported by this browser.";
+        handlePlaybackFailure(networkFailure ? "network" : "codec", message, generation);
       });
       mpegtsPlayer.on(window.mpegts.Events.STATISTICS_INFO, stats => {
         lastPlaybackStats = stats;
@@ -639,14 +747,12 @@ async function playItem(item, trackRecent = true, randomAttempt = false) {
     }
     elements.playerPanel.scrollIntoView({ behavior: "smooth", block: "start" });
   } catch (error) {
-    if (generation === playbackGeneration) {
-      elements.playerMessage.textContent = error.message;
-      showStatus(error.message, true);
-    }
+    if (generation === playbackGeneration) handlePlaybackFailure("network", error.message, generation);
   }
 }
 
 function stopPlayer() {
+  cancelPlaybackStallTimer();
   elements.player.pause();
   if (mpegtsPlayer) {
     mpegtsPlayer.pause();
@@ -666,6 +772,7 @@ function closePlayer() {
     return;
   }
   finishRandomPlayback();
+  resetPlaybackRecovery();
   playbackGeneration += 1;
   const sessionId = playbackSessionId;
   playbackSessionId = null;
@@ -920,9 +1027,19 @@ for (const [index, handle] of [...document.querySelectorAll(".resize-handle")].e
 }
 
 elements.player.addEventListener("error", () => {
-  if (elements.player.hidden) return;
-  elements.playerMessage.textContent = "This browser could not play the selected stream or its video codec. Try another channel or a browser with support for this format.";
-  retryRandomChannel();
+  if (elements.player.hidden || !playbackSessionId) return;
+  const source = elements.player.currentSrc || elements.player.src;
+  if (source && !source.includes(`sessionId=${playbackSessionId}`)) return;
+  const errorCode = elements.player.error?.code;
+  if (errorCode === 1) return;
+  if (errorCode === 2) {
+    handlePlaybackFailure("network", "The browser lost its connection to the stream.");
+    return;
+  }
+  const message = errorCode === 4
+    ? "This browser does not support the stream format. Try another channel or a browser that supports it."
+    : "The stream could not be decoded. Its codec may not be supported by this browser.";
+  handlePlaybackFailure("codec", message);
 });
 elements.playbackSettingsForm.addEventListener("submit", async event => {
   event.preventDefault();
