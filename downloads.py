@@ -93,12 +93,11 @@ class DownloadManager:
                 part_path.chmod(0o600)
                 if job["rangeSupported"] and (job["etag"] or job["lastModified"]):
                     job["bytesDownloaded"] = part_path.stat().st_size
-                    job["status"] = "queued"
                 else:
                     part_path.unlink(missing_ok=True)
+                if job["status"] != "paused":
                     job["status"] = "queued"
-                    job["bytesDownloaded"] = 0
-            elif job["status"] not in {"failed", "unavailable"}:
+            elif job["status"] not in {"failed", "unavailable", "paused"}:
                 job["status"] = "queued"
             self.jobs[job["id"]] = job
         self._persist_locked()
@@ -276,8 +275,9 @@ class DownloadManager:
             self.closed = True
             if self.active_id:
                 job = self.jobs.get(self.active_id)
-                if job:
-                    job["status"] = "paused"
+                if job and job["status"] in {"waiting", "downloading"}:
+                    # An interruption is eligible to restart; an explicit Pause is not.
+                    job["status"] = "queued"
                 event = self.events.get(self.active_id)
                 if event:
                     event.set()
@@ -330,7 +330,8 @@ class DownloadManager:
                     if key in self.remove_requested:
                         self.remove_requested.discard(key)
                         self._delete_job_locked(key)
-                    elif result == "paused":
+                    elif result == "paused" or (event.is_set() and result != "complete"):
+                        # A late provider result must not undo the requested cancellation.
                         if job["status"] == "paused":
                             if not (job["rangeSupported"] and (job["etag"] or job["lastModified"])):
                                 self._reset_partial_locked(job)
