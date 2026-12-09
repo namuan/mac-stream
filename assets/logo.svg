@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="126" height="126" viewBox="0 0 126 126">
+  <title>Untitled-1</title>
+  <g id="Layer_1" data-name="Layer 1">
+    <path id="MacStream_mark" data-name="MacStream mark" d="M25 0 L101 0 C114.807 0 126 11.193 126 25 L126 101 C126 114.807 114.807 126 101 126 L25 126 C11.193 126 0 114.807 0 101 L0 25 C0 11.193 11.193 0 25 0 Z" fill="#11283f"/>
+    <path id="Player_window" data-name="Player window" d="M32 20 L94 20 C99.523 20 104 24.477 104 30 L104 72 C104 77.523 99.523 82 94 82 L32 82 C26.477 82 22 77.523 22 72 L22 30 C22 24.477 26.477 20 32 20 Z" fill="none" stroke="#73e0d0" stroke-width="5" stroke-miterlimit="10"/>
+    <polygon id="Play" points="56,35 56,68 81,51.5" fill="#a8f06a"/>
+    <path id="Window_stand" data-name="Window stand" d="M63 85 L63 95 M46 97 L80 97" fill="none" stroke="#73e0d0" stroke-width="5" stroke-linecap="round" stroke-miterlimit="10"/>
+  </g>
+</svg>

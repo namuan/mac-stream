@@ -7,6 +7,7 @@ final class MacStreamMenuBar: NSObject, NSApplicationDelegate {
     private let projectDirectory = Bundle.main.bundleURL.deletingLastPathComponent()
     private var serverProcess: Process?
     private var readinessTimer: Timer?
+    private var menuBarIcon: NSImage?
     private var serverReady = false
     private var openingBrowser = false
 
@@ -33,7 +34,15 @@ final class MacStreamMenuBar: NSObject, NSApplicationDelegate {
             item.target = self
         }
         statusItem.menu = menu
-        statusItem.button?.title = "MacStream"
+        if let iconURL = Bundle.main.resourceURL?.appendingPathComponent("logo.png"),
+           let image = NSImage(contentsOf: iconURL) {
+            image.size = NSSize(width: 18, height: 18)
+            menuBarIcon = image
+        }
+        statusItem.button?.image = menuBarIcon
+        statusItem.button?.imagePosition = .imageOnly
+        statusItem.button?.title = menuBarIcon == nil ? "MacStream" : ""
+        statusItem.button?.toolTip = "MacStream"
     }
 
     private func startServer() {
@@ -105,7 +114,8 @@ final class MacStreamMenuBar: NSObject, NSApplicationDelegate {
 
     private func updateMenuStatus(_ title: String) {
         statusItem.menu?.items.first(where: { $0.action == nil && $0.title != "" })?.title = title
-        statusItem.button?.title = serverReady ? "MacStream" : "MacStream…"
+        statusItem.button?.title = menuBarIcon == nil ? (serverReady ? "MacStream" : "MacStream…") : ""
+        statusItem.button?.toolTip = title
         statusItem.menu?.items.first(where: { $0.action == #selector(openMacStream) })?.isEnabled = serverReady
         statusItem.menu?.items.first(where: { $0.action == #selector(refreshPlaylist) })?.isEnabled = serverReady
     }
