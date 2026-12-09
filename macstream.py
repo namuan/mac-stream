@@ -238,6 +238,7 @@ def parse_args():
     parser.add_argument("--port", type=int, default=8765, help="Local web server port")
     parser.add_argument("--refresh", action="store_true", help="Fetch a fresh playlist on startup")
     parser.add_argument("--reset", action="store_true", help="Forget saved credentials")
+    parser.add_argument("--no-browser", action="store_true", help="Do not open a browser at startup")
     return parser.parse_args()
 
 
@@ -1528,7 +1529,8 @@ def main(args):
     server.timeout = 0.5
     url = f"http://127.0.0.1:{args.port}/"
     logging.info("serving MacStream at %s", url)
-    webbrowser.open(url)
+    if not args.no_browser:
+        webbrowser.open(url)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

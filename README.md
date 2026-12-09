@@ -21,6 +21,17 @@ On first launch, enter the server URL, username, and password in the app. MacStr
 
 The desktop layout has three panes: categories, browsing, and playback. Search filters channels and series. In On Demand mode, switch between the channel list and series grouped from explicit `SxxExx` playlist names; episodes are ordered by season and episode. Categories remain available as filters, and Live TV keeps its channel-focused view. The playlist does not provide structured metadata, so the series library derives title and year from names; external metadata lookup is not performed. Channels can be sorted by playlist order, name, category, favorites, or recently played. Recent plays are persisted with the local config. Select an item to play it; MPEG-TS streams use the bundled MSE player, while other formats use the browser's native video support. Playback sessions cancel stale requests on channel changes. Upstream connection limits are configurable from 1 to 4 in the Connection panel; keep the default of 1 unless your provider permits more. The app caches On Demand byte ranges locally up to 2 GiB, serving overlapping browser requests without opening another provider connection. Live TV includes Pause, rewind, and Go Live controls backed by one rolling local buffer shared with recording. Set its disk budget from 64 MB to 1 GB in playback settings; the default is 256 MB. Buffer data is owner-only and removed when the playback session ends. Use the recording controls in the player to record one live channel at a time; the finalized MP4 path is displayed when recording ends. Native On Demand files can be queued with the download arrow beside a title; the Downloads panel supports pause, resume, removal, progress, storage accounting, integrity checks, and local playback. Downloads are stored in `~/.macstream/downloads/` with owner-only permissions. Resume after interruption is used only when the provider supports byte ranges and a validator; otherwise the partial file is discarded and the item restarts from byte zero. Downloads wait without timing out for an available provider slot and yield to interactive playback. With a single-stream provider, a download waits until playback releases its connection; it does not open a competing stream. The download budget is configurable from 1–100 GB (default 20 GB), separate from the live rewind budget.
 
+## macOS menu bar app
+
+Build a local menu bar app from this checkout with:
+
+```sh
+sh build-macos-app.sh
+open MacStream.app
+```
+
+The menu bar app starts the local server in the background, opens the browser UI when it is ready, and provides Open, Refresh Playlist, and Quit actions. It requires the Xcode Command Line Tools to build, `uv` to run the Python server, and FFmpeg on `PATH` for MPEG-TS playback and recording. The app bundle uses this checkout, so keep the project directory in place while using it. The existing `./macstream.py` command-line launch remains available.
+
 Useful options:
 
 ```sh

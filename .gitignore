@@ -14,6 +14,7 @@ logs/
 .env.*
 
 .DS_Store
+MacStream.app/
 .AppleDouble
 .Spotlight-V100
 .Trashes
