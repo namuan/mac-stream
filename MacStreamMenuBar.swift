@@ -5,6 +5,7 @@ import Darwin
 final class MacStreamMenuBar: NSObject, NSApplicationDelegate {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let projectDirectory = Bundle.main.bundleURL.deletingLastPathComponent()
+    private let serverPort = 38471
     private var serverProcess: Process?
     private var readinessTimer: Timer?
     private var menuBarIcon: NSImage?
@@ -53,7 +54,7 @@ final class MacStreamMenuBar: NSObject, NSApplicationDelegate {
         }
         let process = Process()
         process.executableURL = uv
-        process.arguments = ["run", "--quiet", "--script", projectDirectory.appendingPathComponent("macstream.py").path, "--no-browser"]
+        process.arguments = ["run", "--quiet", "--script", projectDirectory.appendingPathComponent("macstream.py").path, "--port", String(serverPort), "--no-browser"]
         process.currentDirectoryURL = projectDirectory
         var environment = ProcessInfo.processInfo.environment
         environment["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:" + (environment["PATH"] ?? "")
@@ -95,7 +96,7 @@ final class MacStreamMenuBar: NSObject, NSApplicationDelegate {
             timer.invalidate()
             return
         }
-        var request = URLRequest(url: URL(string: "http://127.0.0.1:8765/api/state")!)
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(serverPort)/api/state")!)
         request.timeoutInterval = 1
         URLSession.shared.dataTask(with: request) { [weak self] _, response, _ in
             guard let self, (response as? HTTPURLResponse)?.statusCode == 200 else { return }
@@ -106,7 +107,7 @@ final class MacStreamMenuBar: NSObject, NSApplicationDelegate {
                 self.updateMenuStatus("MacStream is running")
                 if !self.openingBrowser {
                     self.openingBrowser = true
-                    NSWorkspace.shared.open(URL(string: "http://127.0.0.1:8765/")!)
+                    NSWorkspace.shared.open(URL(string: "http://127.0.0.1:\(self.serverPort)/")!)
                 }
             }
         }.resume()
@@ -121,11 +122,11 @@ final class MacStreamMenuBar: NSObject, NSApplicationDelegate {
     }
 
     @objc private func openMacStream() {
-        NSWorkspace.shared.open(URL(string: "http://127.0.0.1:8765/")!)
+        NSWorkspace.shared.open(URL(string: "http://127.0.0.1:\(serverPort)/")!)
     }
 
     @objc private func refreshPlaylist() {
-        var request = URLRequest(url: URL(string: "http://127.0.0.1:8765/api/refresh")!)
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(serverPort)/api/refresh")!)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = Data("{}".utf8)

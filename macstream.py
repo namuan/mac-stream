@@ -235,7 +235,7 @@ def setup_logging(verbosity):
 def parse_args():
     parser = ArgumentParser(description=__doc__, formatter_class=RawDescriptionHelpFormatter)
     parser.add_argument("-v", "--verbose", action="count", default=0, dest="verbose")
-    parser.add_argument("--port", type=int, default=8765, help="Local web server port")
+    parser.add_argument("--port", type=int, default=38471, help="Local web server port")
     parser.add_argument("--refresh", action="store_true", help="Fetch a fresh playlist on startup")
     parser.add_argument("--reset", action="store_true", help="Forget saved credentials")
     parser.add_argument("--no-browser", action="store_true", help="Do not open a browser at startup")
