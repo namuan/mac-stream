@@ -118,6 +118,8 @@ button, input { font: inherit; }
 .player-empty p { margin: 12px 0 0; font-size: 13px; }
 .play-mark { display: grid; place-items: center; width: 54px; height: 54px; padding-left: 4px; border: 1px solid #ffffff22; border-radius: 50%; color: #a8abb4; font-size: 18px; }
 .player-message { flex: 0 0 auto; min-height: 0; margin: 0; padding-top: 8px; color: #b6bbc5; font-size: 12px; }
+.player-diagnostics { flex: 0 0 auto; padding-top: 8px; }
+.player-diagnostics pre { max-height: 220px; overflow: auto; margin: 8px 0 0; padding: 10px; border: 1px solid var(--border); border-radius: 7px; background: #f7f8fa; color: #343943; font: 11px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .recording-controls { flex: 0 0 auto; padding-top: 12px; }
 .recording-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .recording-status { min-height: 0; margin: 7px 0 0; color: #b6bbc5; font-size: 12px; overflow-wrap: anywhere; }

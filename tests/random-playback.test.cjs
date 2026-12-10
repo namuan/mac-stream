@@ -116,11 +116,13 @@ async function setup(picks, enableMpegts = false) {
   return {
     saved, exclusions, sessions, deletedSessions, playerConfigs, timers, timerDelays,
     status: element("#status"),
+    diagnostics: element("#player-diagnostics"),
+    diagnosticsContent: element("#diagnostics-content"),
     showStatus: (message, isError) => vm.runInContext(`showStatus(${JSON.stringify(message)}, ${Boolean(isError)})`, context),
     statusDismissTimer: () => vm.runInContext("statusDismissTimer", context),
     pendingActionTimers: () => [...timers.keys()].filter(id => id !== vm.runInContext("statusDismissTimer", context)).length,
     fail: code => {
-      element("#video-player").error = { code };
+      element("#video-player").error = { code, message: "Failed at https://user:pass@provider.example/live?token=secret" };
       element("#video-player").dispatchEvent(new Event("error"));
     },
     setRecordingStatus: status => vm.runInContext(`recordingInfo.status = ${JSON.stringify(status)}`, context),
@@ -292,6 +294,13 @@ test("unsupported codecs are not retried", async () => {
   assert.match(ui.status.textContent, /codec/i);
   assert.equal(ui.pendingActionTimers(), 0);
   assert.deepEqual(ui.deletedSessions, ["session-1"]);
+  const report = JSON.parse(ui.diagnosticsContent.textContent);
+  assert.equal(report.channel.name, "available");
+  assert.equal(report.channel.streamType, "mp4");
+  assert.equal(report.playback.errorCode, 3);
+  assert.equal(report.playback.sessionId, "session-1");
+  assert.match(report.playback.errorMessage, /\[redacted URL\]/);
+  assert.doesNotMatch(JSON.stringify(report), /user:pass|token=secret/);
 });
 
 test("network failures during recording preserve the active playback session", async () => {

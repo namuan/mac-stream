@@ -30,7 +30,7 @@ sh build-macos-app.sh
 open MacStream.app
 ```
 
-The menu bar app starts the local server in the background on port `38471`, opens the browser UI when it is ready, and provides Open, Refresh Playlist, and Quit actions. The command-line server uses the same default port; override it with `--port` if needed. It requires the Xcode Command Line Tools to build, `uv` to run the Python server, and FFmpeg on `PATH` for MPEG-TS playback and recording. The app bundle uses this checkout, so keep the project directory in place while using it. The existing `./macstream.py` command-line launch remains available.
+The menu bar app starts the local server in the background on port `38471`, opens the browser UI when it is ready, and provides Open, Refresh Playlist, View Logs, and Quit actions. View Logs opens `logs/macstream.log` in the default text editor. The command-line server uses the same default port; override it with `--port` if needed. It requires the Xcode Command Line Tools to build, `uv` to run the Python server, and FFmpeg on `PATH` for MPEG-TS playback and recording. The app bundle uses this checkout, so keep the project directory in place while using it. The existing `./macstream.py` command-line launch remains available.
 
 Useful options:
 

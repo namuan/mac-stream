@@ -27,8 +27,9 @@ final class MacStreamMenuBar: NSObject, NSApplicationDelegate {
         let menu = NSMenu()
         menu.addItem(NSMenuItem(title: "Open MacStream", action: #selector(openMacStream), keyEquivalent: "o"))
         menu.addItem(NSMenuItem(title: "Refresh Playlist", action: #selector(refreshPlaylist), keyEquivalent: "r"))
+        menu.addItem(NSMenuItem(title: "View Logs", action: #selector(viewLogs), keyEquivalent: "l"))
         menu.addItem(NSMenuItem(title: "Starting MacStream…", action: nil, keyEquivalent: ""))
-        menu.items[2].isEnabled = false
+        menu.items[3].isEnabled = false
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit MacStream", action: #selector(quitMacStream), keyEquivalent: "q"))
         for item in menu.items where item.action != nil {
@@ -123,6 +124,15 @@ final class MacStreamMenuBar: NSObject, NSApplicationDelegate {
 
     @objc private func openMacStream() {
         NSWorkspace.shared.open(URL(string: "http://127.0.0.1:\(serverPort)/")!)
+    }
+
+    @objc private func viewLogs() {
+        let logURL = projectDirectory.appendingPathComponent("logs/macstream.log")
+        guard FileManager.default.fileExists(atPath: logURL.path) else {
+            showError("No log file exists yet.")
+            return
+        }
+        NSWorkspace.shared.open(logURL)
     }
 
     @objc private func refreshPlaylist() {

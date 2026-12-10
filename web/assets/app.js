@@ -65,6 +65,9 @@ const elements = {
   playerTitle: document.querySelector("#player-title"),
   playerCategory: document.querySelector("#player-category"),
   playerMessage: document.querySelector("#player-message"),
+  playerDiagnostics: document.querySelector("#player-diagnostics"),
+  diagnosticsContent: document.querySelector("#diagnostics-content"),
+  copyDiagnostics: document.querySelector("#copy-diagnostics"),
   closePlayer: document.querySelector("#close-player"),
   startRecording: document.querySelector("#start-recording"),
   stopRecording: document.querySelector("#stop-recording"),
@@ -740,7 +743,58 @@ function cancelPlaybackSession() {
   if (sessionId) void api(`/api/playback-sessions/${sessionId}`, { method: "DELETE", body: JSON.stringify({ clientId: playbackClientId }) }).catch(() => {});
 }
 
-function handlePlaybackFailure(kind, message, generation = playbackGeneration) {
+function sanitizeDiagnosticValue(value, depth = 0, seen = new WeakSet()) {
+  if (value === null || value === undefined || typeof value === "number" || typeof value === "boolean") return value ?? null;
+  if (typeof value === "string") return value.replace(/https?:\/\/[^\s"'<>]+/gi, "[redacted URL]").slice(0, 2000);
+  if (depth >= 5) return "[maximum detail depth reached]";
+  if (typeof value !== "object") return String(value);
+  if (seen.has(value)) return "[circular reference]";
+  seen.add(value);
+  if (Array.isArray(value)) return value.slice(0, 30).map(entry => sanitizeDiagnosticValue(entry, depth + 1, seen));
+  return Object.fromEntries(Object.entries(value).filter(([key]) => !/(^url$|uri|source)/i.test(key)).slice(0, 40).map(([key, entry]) => [key, sanitizeDiagnosticValue(entry, depth + 1, seen)]));
+}
+
+function playbackDiagnosticReport(cause = {}) {
+  const mediaError = elements.player.error;
+  const buffered = [];
+  try {
+    for (let index = 0; index < elements.player.buffered.length; index += 1) {
+      buffered.push({ start: elements.player.buffered.start(index), end: elements.player.buffered.end(index) });
+    }
+  } catch (error) {
+    buffered.push({ error: error.message });
+  }
+  return sanitizeDiagnosticValue({
+    timestamp: new Date().toISOString(),
+    channel: { id: state.selectedId, name: state.selectedItem?.name, category: state.selectedItem?.category, streamType: state.selectedItem?.streamType },
+    browser: typeof navigator === "undefined" ? "unavailable" : navigator.userAgent,
+    capabilities: { mpegtsSupported: Boolean(window.mpegts?.isSupported?.()), mediaSource: typeof window.MediaSource !== "undefined", managedMediaSource: typeof window.ManagedMediaSource !== "undefined" },
+    playback: { generation: playbackGeneration, sessionId: playbackSessionId, readyState: elements.player.readyState, networkState: elements.player.networkState, currentTime: elements.player.currentTime, duration: Number.isFinite(elements.player.duration) ? elements.player.duration : null, paused: elements.player.paused, errorCode: mediaError?.code ?? null, errorMessage: mediaError?.message ?? null, buffered, stats: lastPlaybackStats },
+    cause
+  });
+}
+
+function displayPlaybackFailure(message, cause = {}) {
+  elements.playerMessage.textContent = message;
+  elements.diagnosticsContent.textContent = JSON.stringify(playbackDiagnosticReport(cause), null, 2);
+  elements.playerDiagnostics.hidden = false;
+}
+
+elements.copyDiagnostics.addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(elements.diagnosticsContent.textContent);
+    elements.copyDiagnostics.textContent = "Copied";
+    setTimeout(() => { elements.copyDiagnostics.textContent = "Copy diagnostics"; }, 2000);
+  } catch {
+    const selection = window.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(elements.diagnosticsContent);
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }
+});
+
+function handlePlaybackFailure(kind, message, generation = playbackGeneration, diagnosticContext = {}) {
   if (generation !== playbackGeneration || !Number.isInteger(state.selectedId)) return;
   if (["starting", "recording", "stopping"].includes(recordingInfo.status)) {
     const recordingMessage = "The stream was interrupted during recording. Stop recording to finalize the file; automatic reconnect is paused to protect the recording.";
@@ -756,7 +810,7 @@ function handlePlaybackFailure(kind, message, generation = playbackGeneration) {
     if (playbackRecovery.generation !== generation) playbackRecovery = { attempts: 0, timer: null, generation };
     if (playbackRecovery.attempts >= playbackRecoveryDelays.length) {
       const failure = `Connection could not be restored after ${playbackRecoveryDelays.length} retries. Try another channel.`;
-      elements.playerMessage.textContent = failure;
+      displayPlaybackFailure(failure, diagnosticContext);
       showStatus(failure, true);
       reportPlaybackDiagnostics(lastPlaybackStats, "recovery_failed");
       if (randomPlayback.active) retryRandomChannel();
@@ -776,8 +830,8 @@ function handlePlaybackFailure(kind, message, generation = playbackGeneration) {
     }, delay);
     return;
   }
+  displayPlaybackFailure(message, diagnosticContext);
   cancelPlaybackSession();
-  elements.playerMessage.textContent = message;
   showStatus(message, true);
   reportPlaybackDiagnostics(lastPlaybackStats, "codec_error");
   if (randomPlayback.active) retryRandomChannel();
@@ -947,7 +1001,7 @@ function createMpegTsPlayer(url, item, generation) {
     const message = networkFailure
       ? "The connection to the stream was interrupted."
       : "The stream format or codec is unsupported by this browser.";
-    handlePlaybackFailure(networkFailure ? "network" : "codec", message, generation);
+    handlePlaybackFailure(networkFailure ? "network" : "codec", message, generation, { mpegts: { type, detail, info } });
   });
   mpegtsPlayer.on(window.mpegts.Events.STATISTICS_INFO, stats => {
     lastPlaybackStats = stats;
@@ -1010,6 +1064,8 @@ async function playItem(item, trackRecent = true, randomAttempt = false, recover
   elements.playerTitle.textContent = item.name || "Unnamed channel";
   elements.playerCategory.textContent = item.category || "Uncategorized";
   elements.playerMessage.textContent = "";
+  elements.playerDiagnostics.hidden = true;
+  elements.diagnosticsContent.textContent = "";
   const previousSessionId = playbackSessionId;
   playbackSessionId = null;
   stopPlayer();
@@ -1032,7 +1088,7 @@ async function playItem(item, trackRecent = true, randomAttempt = false, recover
     return;
   }
   if (item.streamType === "mpegts" && (!window.mpegts || !window.mpegts.isSupported())) {
-    elements.playerMessage.textContent = "This browser does not support MPEG-TS playback through Media Source Extensions.";
+    displayPlaybackFailure("This browser does not support MPEG-TS playback through Media Source Extensions.", { reason: "mpegts_unsupported" });
     elements.playerPanel.scrollIntoView({ behavior: "smooth", block: "start" });
     return;
   }
@@ -1493,7 +1549,7 @@ elements.player.addEventListener("play", () => {
 elements.player.addEventListener("error", () => {
   if (elements.player.hidden) return;
   if (!playbackSessionId && state.selectedItem?.offlineUrl) {
-    elements.playerMessage.textContent = "This browser could not play the downloaded format or codec.";
+    displayPlaybackFailure("This browser could not play the downloaded format or codec.", { reason: "offline_media_error", mediaError: elements.player.error });
     return;
   }
   if (!playbackSessionId) return;
@@ -1502,13 +1558,13 @@ elements.player.addEventListener("error", () => {
   const errorCode = elements.player.error?.code;
   if (errorCode === 1) return;
   if (errorCode === 2) {
-    handlePlaybackFailure("network", "The browser lost its connection to the stream.");
+    handlePlaybackFailure("network", "The browser lost its connection to the stream.", playbackGeneration, { reason: "media_element_error", mediaError: elements.player.error });
     return;
   }
   const message = errorCode === 4
     ? "This browser does not support the stream format. Try another channel or a browser that supports it."
     : "The stream could not be decoded. Its codec may not be supported by this browser.";
-  handlePlaybackFailure("codec", message);
+  handlePlaybackFailure("codec", message, playbackGeneration, { reason: "media_element_error", mediaError: elements.player.error });
 });
 elements.playbackSettingsForm.addEventListener("submit", async event => {
   event.preventDefault();
