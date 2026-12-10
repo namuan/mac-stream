@@ -46,6 +46,7 @@ async function setup(picks, enableMpegts = false) {
     return elements.get(selector);
   };
   const saved = [];
+  let clearedHistory = 0;
   const exclusions = [];
   const sessions = [];
   const deletedSessions = [];
@@ -107,6 +108,7 @@ async function setup(picks, enableMpegts = false) {
       }
       if (url.startsWith("/api/playback-sessions/") && method === "DELETE") deletedSessions.push(url.split("/").pop());
       if (url.startsWith("/api/recently-played/") && method === "POST") saved.push(url.split("/").pop());
+      if (url === "/api/recently-played" && method === "DELETE") clearedHistory += 1;
       return response({});
     }
   });
@@ -115,6 +117,8 @@ async function setup(picks, enableMpegts = false) {
 
   return {
     saved, exclusions, sessions, deletedSessions, playerConfigs, timers, timerDelays,
+    clearHistory: () => element("#clear-recent-history").dispatchEvent(new Event("click")),
+    clearedHistory: () => clearedHistory,
     status: element("#status"),
     diagnostics: element("#player-diagnostics"),
     diagnosticsContent: element("#diagnostics-content"),
@@ -188,6 +192,17 @@ test("a random retry saves only the channel that starts, even after repeated pla
   assert.deepEqual(ui.saved, ["available"]);
   assert.deepEqual(ui.recentOptions(), ["available"]);
   assert.equal(ui.timers.size, 0);
+});
+
+test("recent playback history can be cleared from the UI", async () => {
+  const ui = await setup([]);
+  ui.playManually();
+  await flush();
+  assert.deepEqual(ui.recentOptions(), ["available"]);
+  ui.clearHistory();
+  await flush();
+  assert.equal(ui.clearedHistory(), 1);
+  assert.deepEqual(ui.recentOptions(), []);
 });
 
 test("exhausted random playback leaves history empty", async () => {

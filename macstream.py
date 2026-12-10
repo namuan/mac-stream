@@ -733,6 +733,14 @@ def put_favorite(favorite_key):
     return jsonify({"saved": True, "favorite": data["favorite"]})
 
 
+@app.delete("/api/recently-played")
+def clear_recently_played():
+    with state.lock:
+        state.config["recently_played"] = []
+        save_config(state.config)
+    return jsonify({"cleared": True})
+
+
 @app.post("/api/recently-played/<favorite_key>")
 def add_recently_played(favorite_key):
     if not re.fullmatch(r"[a-f0-9]{64}", favorite_key):

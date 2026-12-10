@@ -32,6 +32,7 @@ const elements = {
   channelsPane: document.querySelector(".channels-pane"),
   favorites: document.querySelector("#favorites"),
   recentChannel: document.querySelector("#recent-channel"),
+  clearRecentHistory: document.querySelector("#clear-recent-history"),
   count: document.querySelector("#result-count"),
   channelsTitle: document.querySelector("#channels-title"),
   libraryViews: document.querySelector("#library-view-controls"),
@@ -285,7 +286,7 @@ function renderLibraryControls() {
   elements.channelSort.setAttribute("aria-label", state.contentView === "channels" ? "Sort channels" : "Sort series");
   document.querySelector(".channel-sort-wrap .sr-only").textContent = state.contentView === "channels" ? "Sort channels" : "Sort series";
   elements.search.setAttribute("aria-label", state.contentView === "series" ? "Search series" : "Search channels");
-  document.querySelector(".channel-recent-wrap").hidden = available && state.contentView !== "channels";
+  document.querySelector(".recent-tools").hidden = available && state.contentView !== "channels";
   updateChannelSortOptions();
 }
 
@@ -535,6 +536,7 @@ function renderRecentlyPlayed() {
   }
   elements.recentChannel.replaceChildren(...options);
   elements.recentChannel.value = "";
+  elements.clearRecentHistory.disabled = state.recentlyPlayed.length === 0;
 }
 
 function renderFavorites() {
@@ -1398,6 +1400,23 @@ elements.recentChannel.addEventListener("change", () => {
   const item = state.recentlyPlayed.find(entry => entry.favoriteKey === elements.recentChannel.value);
   elements.recentChannel.value = "";
   if (item) openChannel(item, false);
+});
+
+elements.clearRecentHistory.addEventListener("click", async () => {
+  elements.clearRecentHistory.disabled = true;
+  try {
+    const clearing = recentPlayQueue.then(() => api("/api/recently-played", { method: "DELETE" }));
+    recentPlayQueue = clearing.catch(() => {});
+    await clearing;
+    state.recentlyPlayed = [];
+    renderRecentlyPlayed();
+    if (state.sort === "recently-played") await loadPage(false);
+    showStatus("Recent playback history cleared.");
+  } catch (error) {
+    showStatus(error.message, true);
+  } finally {
+    elements.clearRecentHistory.disabled = state.recentlyPlayed.length === 0;
+  }
 });
 
 elements.refresh.addEventListener("click", async () => {
