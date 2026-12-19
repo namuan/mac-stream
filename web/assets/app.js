@@ -553,7 +553,7 @@ function renderFavorites() {
     pill.className = "favorite-pill";
     pill.textContent = item.name || "Unnamed channel";
     pill.title = item.category || item.name || "Favorite channel";
-    pill.addEventListener("click", () => playItem(item));
+    pill.addEventListener("click", () => openChannel(item));
     const remove = document.createElement("button");
     remove.type = "button";
     remove.className = "favorite-remove";
