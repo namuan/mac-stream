@@ -66,6 +66,7 @@ const elements = {
   playerTitle: document.querySelector("#player-title"),
   playerCategory: document.querySelector("#player-category"),
   playerMessage: document.querySelector("#player-message"),
+  dismissPlayerMessage: document.querySelector("#dismiss-player-message"),
   playerDiagnostics: document.querySelector("#player-diagnostics"),
   diagnosticsContent: document.querySelector("#diagnostics-content"),
   copyDiagnostics: document.querySelector("#copy-diagnostics"),
@@ -97,6 +98,11 @@ async function api(path, options = {}) {
   }
   if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
   return data;
+}
+
+function setPlayerMessage(message) {
+  elements.playerMessage.textContent = message;
+  elements.dismissPlayerMessage.hidden = !message;
 }
 
 function showStatus(message, isError = false) {
@@ -713,9 +719,11 @@ function handlePlaybackSignal(event) {
   reportPlaybackDiagnostics(lastPlaybackStats, event);
   if (event === "playing") {
     cancelPlaybackStallTimer();
-    if (playbackRecovery.attempts) {
-      reportPlaybackDiagnostics(lastPlaybackStats, "recovered");
-      elements.playerMessage.textContent = "";
+    if (playbackRecovery.attempts || elements.playerMessage.textContent) {
+      if (playbackRecovery.attempts) reportPlaybackDiagnostics(lastPlaybackStats, "recovered");
+      setPlayerMessage("");
+      elements.playerDiagnostics.hidden = true;
+      elements.diagnosticsContent.textContent = "";
       showStatus("");
     }
     if (bufferedSeconds >= 4 && Number.isFinite(lastPlaybackStats.speed) && lastPlaybackStats.speed > 1024) {
@@ -777,10 +785,17 @@ function playbackDiagnosticReport(cause = {}) {
 }
 
 function displayPlaybackFailure(message, cause = {}) {
-  elements.playerMessage.textContent = message;
+  setPlayerMessage(message);
   elements.diagnosticsContent.textContent = JSON.stringify(playbackDiagnosticReport(cause), null, 2);
   elements.playerDiagnostics.hidden = false;
 }
+
+elements.dismissPlayerMessage.addEventListener("click", () => {
+  setPlayerMessage("");
+  elements.playerDiagnostics.hidden = true;
+  elements.diagnosticsContent.textContent = "";
+  showStatus("");
+});
 
 elements.copyDiagnostics.addEventListener("click", async () => {
   try {
@@ -800,7 +815,7 @@ function handlePlaybackFailure(kind, message, generation = playbackGeneration, d
   if (generation !== playbackGeneration || !Number.isInteger(state.selectedId)) return;
   if (["starting", "recording", "stopping"].includes(recordingInfo.status)) {
     const recordingMessage = "The stream was interrupted during recording. Stop recording to finalize the file; automatic reconnect is paused to protect the recording.";
-    elements.playerMessage.textContent = recordingMessage;
+    setPlayerMessage(recordingMessage);
     showStatus(recordingMessage, true);
     reportPlaybackDiagnostics(lastPlaybackStats, "recording_interrupted");
     return;
@@ -820,7 +835,7 @@ function handlePlaybackFailure(kind, message, generation = playbackGeneration, d
     }
     const delay = playbackRecoveryDelays[playbackRecovery.attempts];
     playbackRecovery.attempts += 1;
-    elements.playerMessage.textContent = `Connection interrupted. Reconnecting in ${delay / 1000} s (attempt ${playbackRecovery.attempts}/${playbackRecoveryDelays.length}).`;
+    setPlayerMessage(`Connection interrupted. Reconnecting in ${delay / 1000} s (attempt ${playbackRecovery.attempts}/${playbackRecoveryDelays.length}).`);
     showStatus(elements.playerMessage.textContent);
     reportPlaybackDiagnostics(lastPlaybackStats, "reconnecting");
     playbackRecovery.timer = setTimeout(() => {
@@ -864,7 +879,7 @@ function retryRandomChannel(generation = randomPlaybackGeneration) {
   randomPlayback.currentId = null;
   clearTimeout(randomPlayback.timer);
   cancelPlaybackSession();
-  elements.playerMessage.textContent = `${state.selectedItem?.name || "Channel"} is unavailable. Trying another random channel…`;
+  setPlayerMessage(`${state.selectedItem?.name || "Channel"} is unavailable. Trying another random channel…`);
   showStatus(elements.playerMessage.textContent);
   void tryRandomChannel(generation);
 }
@@ -1012,7 +1027,7 @@ function createMpegTsPlayer(url, item, generation) {
   mpegtsPlayer.attachMediaElement(elements.player);
   mpegtsPlayer.load();
   mpegtsPlayer.play().catch(() => {
-    if (generation === playbackGeneration) elements.playerMessage.textContent = "Stream connected, but playback did not start. Press Play in the controls.";
+    if (generation === playbackGeneration) setPlayerMessage("Stream connected, but playback did not start. Press Play in the controls.");
   });
 }
 
@@ -1065,7 +1080,7 @@ async function playItem(item, trackRecent = true, randomAttempt = false, recover
   }
   elements.playerTitle.textContent = item.name || "Unnamed channel";
   elements.playerCategory.textContent = item.category || "Uncategorized";
-  elements.playerMessage.textContent = "";
+  setPlayerMessage("");
   elements.playerDiagnostics.hidden = true;
   elements.diagnosticsContent.textContent = "";
   const previousSessionId = playbackSessionId;
@@ -1084,7 +1099,7 @@ async function playItem(item, trackRecent = true, randomAttempt = false, recover
     elements.player.src = item.offlineUrl;
     elements.player.load();
     elements.player.play().catch(() => {
-      if (generation === playbackGeneration) elements.playerMessage.textContent = "Playback did not start automatically. Press Play in the controls.";
+      if (generation === playbackGeneration) setPlayerMessage("Playback did not start automatically. Press Play in the controls.");
     });
     elements.playerPanel.scrollIntoView({ behavior: "smooth", block: "start" });
     return;
@@ -1115,7 +1130,7 @@ async function playItem(item, trackRecent = true, randomAttempt = false, recover
       elements.player.src = `${streamUrl.pathname}${streamUrl.search}`;
       elements.player.load();
       elements.player.play().catch(() => {
-        if (generation === playbackGeneration) elements.playerMessage.textContent = "Playback did not start automatically. Press Play in the controls.";
+        if (generation === playbackGeneration) setPlayerMessage("Playback did not start automatically. Press Play in the controls.");
       });
     }
     elements.playerPanel.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -1157,7 +1172,7 @@ function closePlayer() {
   playbackSessionId = null;
   stopPlayer();
   if (sessionId) void api(`/api/playback-sessions/${sessionId}`, { method: "DELETE", body: JSON.stringify({ clientId: playbackClientId }) }).catch(() => {});
-  elements.playerMessage.textContent = "";
+  setPlayerMessage("");
   elements.playerTitle.textContent = "Select a channel";
   elements.playerCategory.textContent = "Choose a channel from the middle pane.";
   elements.playerEmpty.hidden = false;

@@ -120,7 +120,10 @@ button, input { font: inherit; }
 .player-empty { flex: 1 1 auto; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 220px; color: #888b95; }
 .player-empty p { margin: 12px 0 0; font-size: 13px; }
 .play-mark { display: grid; place-items: center; width: 54px; height: 54px; padding-left: 4px; border: 1px solid #ffffff22; border-radius: 50%; color: #a8abb4; font-size: 18px; }
-.player-message { flex: 0 0 auto; min-height: 0; margin: 0; padding-top: 8px; color: #b6bbc5; font-size: 12px; }
+.player-message-row { display: flex; align-items: flex-start; gap: 8px; }
+.player-message { flex: 1 1 auto; min-width: 0; min-height: 0; margin: 0; padding-top: 8px; color: #b6bbc5; font-size: 12px; }
+.player-message-dismiss { flex: 0 0 auto; margin-top: 5px; padding: 0 5px; border: 0; background: transparent; color: #b6bbc5; font-size: 18px; line-height: 1; cursor: pointer; }
+.player-message-dismiss:hover { color: #fff; }
 .player-diagnostics { flex: 0 0 auto; padding-top: 8px; }
 .player-diagnostics pre { max-height: 220px; overflow: auto; margin: 8px 0 0; padding: 10px; border: 1px solid var(--border); border-radius: 7px; background: #f7f8fa; color: #343943; font: 11px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .recording-controls { flex: 0 0 auto; padding-top: 12px; }
